@@ -18,6 +18,8 @@ builder.AddFalconRateLimiting();
 // 1. Order log consumer. KafkaWorker assigns the partitions and start offsets itself.
 builder.AddKafkaConsumer<Ignore, OrderMessage>("kafka", settings =>
 {
+    // It builds a producer from these consumer settings, which Kafka rejects. See AddFalconKafkaCheck.
+    settings.DisableHealthChecks = true;
     settings.Config.GroupId = "matching-engine";
     // The engine knows exactly where to continue. If that offset is gone it must stop, not skip orders.
     settings.Config.AutoOffsetReset = AutoOffsetReset.Error;

@@ -2,7 +2,9 @@ using FalconFX.TradeProcessor;
 using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using Xunit;
 
@@ -15,6 +17,26 @@ public class TradeProcessorRegistrationTests
     {
         // AddNpgsqlDbContext only registers the DbContext; Worker resolves NpgsqlDataSource
         // directly for COPY FROM STDIN, so the registration must exist independently.
+        using var provider = BuildServices();
+
+        provider.GetRequiredService<NpgsqlDataSource>().Should().NotBeNull();
+    }
+
+    [Fact]
+    public void AddTradeProcessorServices_ChecksKafkaOnlyWithItsOwnHealthCheck()
+    {
+        // The check of the Aspire integration builds a producer from the consumer's settings. Kafka
+        // rejects one of them, so that check always reported the service as unhealthy.
+        using var provider = BuildServices();
+
+        provider.GetRequiredService<IOptions<HealthCheckServiceOptions>>().Value.Registrations
+            .Select(r => r.Name)
+            .Where(name => name.Contains("kafka", StringComparison.OrdinalIgnoreCase))
+            .Should().Equal("kafka");
+    }
+
+    private static ServiceProvider BuildServices()
+    {
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
         {
             EnvironmentName = Environments.Development
@@ -30,8 +52,6 @@ public class TradeProcessorRegistrationTests
 
         builder.AddTradeProcessorServices();
 
-        using var provider = builder.Services.BuildServiceProvider();
-
-        provider.GetRequiredService<NpgsqlDataSource>().Should().NotBeNull();
+        return builder.Services.BuildServiceProvider();
     }
 }

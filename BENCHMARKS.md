@@ -29,19 +29,41 @@ What made the difference:
 * Queue entries became smaller, and delivery confirmations are counted without locks.
 * Runtime-async is enabled for all projects. Its effect was not measured separately.
 
+### Kafka to PostgreSQL
+
+The real TradeProcessor service stores 2,000,000 trades that already wait in the `trades` topic. The rate is the row count divided by the time between the first and the last `InsertedAt`. **Before** is commit `683c479`. Five runs per version, alternating; every run stored each trade exactly once. The script is not part of the repository.
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Trades / sec | 115,050 (109,943–117,599) | **200,936** (197,727–214,585) |
+| Peak memory (RSS) | 604 MB (602–608) | 494 MB (488–496) |
+| CPU time of the service, startup included | 9.8 s (9.6–10.0) | 10.9 s (9.9–11.1) |
+
+What made the difference:
+
+* **Batches are copied straight into the table.** Before, every batch went through a temporary staging table so that repeats could be skipped, which wrote each trade twice. The staging table is now only used while a batch holds repeats, as after a crash. This alone gave about 168,000 trades/s.
+* **Up to three full batches are stored at once.** In four alternating rounds one batch at a time reached 176,000 trades/s, two 193,000 and three 204,000. Four were slower than three in the only run made.
+* **The queue in front of the database is shorter**, 40,000 trades instead of 500,000. The Kafka client already buffers up to 500,000 messages.
+
+What is left is mostly PostgreSQL maintaining four indexes and writing its log. Under sustained load this remains the slowest stage: the engine can produce more than twice as many trades per second.
+
 ### End to end (`--e2e`)
 
-50,000 orders (25,000 trades) through Kafka, engine, Kafka, TradeProcessor and PostgreSQL. Five runs, all trades persisted.
+50,000 orders (25,000 trades) through Kafka, engine, Kafka, TradeProcessor and PostgreSQL. Five runs per version, alternating, all trades persisted. **Before** is commit `683c479`.
 
-| Metric | Median (range) |
-| :--- | ---: |
-| Orders / sec | **52,992** (45,866–56,255) |
-| Total time | 0.94 s (0.89–1.09) |
-| Trade → DB p50 | 349 ms (238–425) |
-| Trade → DB p95 | 447 ms (333–487) |
-| Trade → DB p99 | 466 ms (337–494) |
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Orders / sec | 69,142 (44,559–74,088) | 64,223 (54,567–68,170) |
+| Total time | 0.72 s (0.67–1.12) | 0.78 s (0.73–0.92) |
+| Trade → DB p50 | 192 ms (127–232) | 187 ms (140–216) |
+| Trade → DB p95 | 229 ms (174–307) | 256 ms (200–263) |
+| Trade → DB p99 | 235 ms (184–321) | 261 ms (207–271) |
 
-There is no "before" column, because commit `8101048` did not finish this benchmark here: in each of four runs it had persisted about 12,000 of 25,000 trades after 45 seconds. Two defects were behind this, and both are fixed:
+This round brought no gain here. The burst is only three batches of trades, the services have just started, and completion is checked every 200 ms, so the ranges overlap. In an earlier session on another container of the same type, commit `683c479` reached 52,992 orders/s (45,866–56,255).
+
+`InsertedAt` is now stamped while the rows are copied into the table instead of in a second statement after the copy, so the "after" latencies leave out slightly more of the time up to the commit.
+
+The version before that, commit `8101048`, did not finish this benchmark: in each of four runs it had persisted about 12,000 of 25,000 trades after 45 seconds. Two defects were behind this, and both are fixed:
 
 * **Trace headers piled up.** Messages without a trace shared one empty header list. The tracing wrapper that Aspire puts around the producer adds its header to the list it is given, so the list grew by one entry per trade and was sent with every trade. The engine reached 10 GB of memory. This benchmark traces every message; with the 1% sampling used in production the list would grow more slowly.
 * **The first large batch waited for the compiler.** When the loop that writes rows became hot, the JIT compiled the whole surrounding async method on the spot. That took 2.6 s before and 7.1 s with runtime-async. The loops are now small separate methods.

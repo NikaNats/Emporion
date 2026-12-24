@@ -20,6 +20,9 @@ internal static class TradeProcessorRegistration
         // 1. Configure High-Throughput Kafka Consumer
         builder.AddKafkaConsumer<Ignore, TradeMessage>("kafka", settings =>
         {
+            // This check builds a producer from the consumer's settings, which Kafka rejects, so it
+            // always reported Unhealthy. AddFalconKafkaCheck below asks the broker instead.
+            settings.DisableHealthChecks = true;
             settings.Config.GroupId = "trade-processor-group";
             settings.Config.AutoOffsetReset = AutoOffsetReset.Earliest;
             settings.Config.EnableAutoCommit = true;

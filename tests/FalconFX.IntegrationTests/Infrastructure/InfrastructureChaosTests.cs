@@ -1,4 +1,5 @@
-﻿using Confluent.Kafka;
+﻿using System.Collections.Concurrent;
+using Confluent.Kafka;
 using FalconFX.Protos;
 using FalconFX.TradeProcessor;
 using FalconFX.TradeProcessor.Data;
@@ -226,6 +227,136 @@ public class InfrastructureChaosTests : IAsyncLifetime
         catch (OperationCanceledException)
         {
         }
+    }
+
+    [Fact]
+    public async Task OverlappingBatches_WithRepeatsAndUnreadableTrades_ShouldStoreEachTradeOnceAndReleaseOffsetsInOrder()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        const int trades = 45_000, repeated = 15_000, unreadableAt = 12_345;
+
+        await using var services = CreateStorageServices();
+        var (worker, storedOffsets, subscribed) = CreateWorker(services);
+        await worker.StartAsync(cancellationToken);
+        await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+
+        long offset = 0;
+        for (var id = 1; id <= trades; id++)
+        {
+            if (id == unreadableAt) await worker.EnqueueWorkItemForTest(TradeWorkItem.Skip(0, offset++));
+            await worker.EnqueueWorkItemForTest(new TradeWorkItem(Trade(id), 0, offset++));
+        }
+
+        // An engine that restarts after a crash writes its latest trades again, then new ones.
+        for (var id = trades - repeated + 1; id <= trades + 100; id++)
+            await worker.EnqueueWorkItemForTest(new TradeWorkItem(Trade(id), 0, offset++));
+
+        await WaitUntilAsync(
+            () => Task.FromResult(storedOffsets.LastOrDefault() == offset),
+            TimeSpan.FromSeconds(60), cancellationToken);
+        await worker.StopAsync(cancellationToken);
+
+        storedOffsets.Should().BeInAscendingOrder();
+        (await CountTradesAsync(services, cancellationToken)).Should().Be((trades + 100, trades + 100));
+    }
+
+    [Fact]
+    public async Task OverlappingBatches_WhenOneFailsForGood_ShouldNotReleaseLaterOffsetsAndReplayShouldLoseNothing()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        const int trades = 60_000, rejected = 25_000;
+
+        await using var services = CreateStorageServices();
+        var dataSource = services.GetRequiredService<NpgsqlDataSource>();
+        var (worker, storedOffsets, subscribed) = CreateWorker(services);
+        await worker.StartAsync(cancellationToken);
+        await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+
+        await using (var reject = dataSource.CreateCommand(
+                         $"""ALTER TABLE "Trades" ADD CONSTRAINT "Reject" CHECK ("TradeId" <> {rejected})"""))
+        {
+            await reject.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        // The worker stops reading once it has failed, so this may not get to the end.
+        var feeding = Task.Run(async () =>
+        {
+            for (var id = 1; id <= trades; id++)
+                await worker.EnqueueWorkItemForTest(new TradeWorkItem(Trade(id), 0, id));
+        }, cancellationToken);
+
+        var run = async () => await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(60), cancellationToken);
+        (await run.Should().ThrowAsync<PostgresException>()).Which.SqlState.Should().Be(PostgresErrorCodes.CheckViolation);
+        await feeding.ContinueWith(static _ => { }, cancellationToken).WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+
+        // A stored offset is the next one to read, so at most the rejected trade itself.
+        var resumeAt = storedOffsets.LastOrDefault(1);
+        storedOffsets.Should().BeInAscendingOrder();
+        resumeAt.Should().BeLessThanOrEqualTo(rejected);
+
+        await using (var accept = dataSource.CreateCommand("""ALTER TABLE "Trades" DROP CONSTRAINT "Reject" """))
+        {
+            await accept.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        var (restarted, restartedOffsets, resubscribed) = CreateWorker(services);
+        await restarted.StartAsync(cancellationToken);
+        await resubscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+        for (var id = resumeAt; id <= trades; id++)
+            await restarted.EnqueueWorkItemForTest(new TradeWorkItem(Trade(id), 0, id));
+
+        await WaitUntilAsync(
+            () => Task.FromResult(restartedOffsets.LastOrDefault() == trades + 1),
+            TimeSpan.FromSeconds(60), cancellationToken);
+        await restarted.StopAsync(cancellationToken);
+
+        (await CountTradesAsync(services, cancellationToken)).Should().Be((trades, trades));
+    }
+
+    private static TradeBatchRow Trade(long id) =>
+        new(id, id * 2, id * 2 + 1, 10050, 10, "EURUSD", DateTime.UtcNow.Ticks, LogId: 9);
+
+    private ServiceProvider CreateStorageServices()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContext<TradeDbContext>(options => options.UseNpgsql(_postgresContainer.GetConnectionString()));
+        services.AddSingleton(_ => NpgsqlDataSource.Create(_postgresContainer.GetConnectionString()));
+        return services.BuildServiceProvider();
+    }
+
+    /// <summary>A worker without a real consumer; the offsets it would hand to Kafka are recorded.</summary>
+    private (Worker Worker, ConcurrentQueue<long> StoredOffsets, Task Subscribed) CreateWorker(
+        IServiceProvider services)
+    {
+        var storedOffsets = new ConcurrentQueue<long>();
+        var consumer = Substitute.For<IConsumer<Ignore, TradeMessage>>();
+        consumer.When(c => c.StoreOffset(Arg.Any<TopicPartitionOffset>()))
+            .Do(call => storedOffsets.Enqueue(call.Arg<TopicPartitionOffset>().Offset.Value));
+
+        var redis = Substitute.For<IConnectionMultiplexer>();
+        redis.GetDatabase(Arg.Any<int>(), Arg.Any<object>()).Returns(Substitute.For<IDatabase>());
+
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:kafka"] = _kafkaContainer.GetBootstrapAddress()
+            })
+            .Build();
+
+        var subscribed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new Worker(
+            new WorkerSpyLogger(subscribed, new TaskCompletionSource()), services, consumer, redis, config);
+        return (worker, storedOffsets, subscribed.Task);
+    }
+
+    private static async Task<(long Rows, long Distinct)> CountTradesAsync(
+        IServiceProvider services, CancellationToken cancellationToken)
+    {
+        await using var command = services.GetRequiredService<NpgsqlDataSource>()
+            .CreateCommand("""SELECT count(*), count(DISTINCT "TradeId") FROM "Trades" """);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return (reader.GetInt64(0), reader.GetInt64(1));
     }
 
     private sealed class WorkerSpyLogger(
