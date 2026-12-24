@@ -10,9 +10,9 @@
 
 A production-grade **High-Frequency Trading (HFT) Simulation** engine built on **.NET 11 / C# 15** and **Aspire 17**, demonstrating enterprise-level microservices architecture with low-latency performance optimizations for financial systems.
 
-The pipeline is **at-least-once and crash-consistent** for single-shard matching on a surviving Kafka log: offsets advance only across a contiguous prefix of orders whose trades were acknowledged by the broker, and only up to the last durable, SHA-256-checked OrderBook snapshot. Trades reach PostgreSQL before any ticker is published to Redis. `InsertedAt` is stamped by `clock_timestamp()` in the inserting statement, just before `COMMIT`, so the derived latency does not include the commit flush.
+The engine is a **deterministic state machine over the `orders` log**. After a crash it continues from its last snapshot and produces the same trades with the same IDs, so the trades topic can contain repeats but PostgreSQL stores every trade once. Offsets advance only across a contiguous prefix of orders whose trades were acknowledged by the broker, and only up to the last durable, SHA-256-checked OrderBook snapshot. Trades reach PostgreSQL before any ticker is published to Redis. `InsertedAt` is stamped by `clock_timestamp()` in the inserting statement, just before `COMMIT`, so the derived latency does not include the commit flush.
 
-The matching thread does not allocate per order (asserted by a test with a stub producer). The real Kafka client still allocates when it consumes an order and serializes a trade, and sampled traces add headers. Delivery tickets live in a value-type ring buffer, callback handlers come from a pre-allocated pool, and order IDs are tracked in an open-addressed primitive map. gRPC streams are bounded and rate limited, and account IDs are bound to JWT claims.
+The matching thread does not allocate per order (asserted by a test with a stub producer), and orders are read from Kafka without allocating. What remains is the Kafka client's delivery report, about 400 bytes per trade. Sampled traces add headers. Delivery tickets live in a value-type ring buffer, callback handlers come from a pre-allocated pool, and order IDs are tracked in an open-addressed primitive map. gRPC streams are bounded and rate limited, and account IDs are bound to JWT claims.
 
 ## 🎯 Overview
 
@@ -132,10 +132,12 @@ The core matching engine minimizes GC pressure through targeted memory managemen
 - **Struct-Based Order Pool**: Pre-allocated array of `OrderNode` structs prevents heap allocations during hot path execution.
 - **Intrusive Linked Lists**: Orders maintain `Next` and `Prev` indices instead of heap-allocated references, enabling O(1) insertion and cancellation.
 - **O(1) Bitset BBO**: A three-level 64-bit `PriceLevelBitset` uses hardware TZCNT/LZCNT for loop-free best-bid/ask discovery across up to 262,144 levels.
-- **Single-Writer Matching Core**: A dedicated foreground-priority `Thread` with spin-then-park wakeup; cancels and mutations all flow through the order channel, never from gRPC/Kestrel threads.
+- **Single-Writer Matching Core**: A dedicated foreground-priority `Thread` with spin-then-park wakeup; cancels and mutations all flow through a pre-allocated lock-free ring queue, never from gRPC/Kestrel threads.
 - **Instrument Isolation**: Per-symbol books and per-symbol risk limits; unknown symbols are rejected rather than silently matched as EURUSD.
-- **Low-Allocation Delivery Tracking**: A generation-checked value-type ticket ring, a pooled delivery-report handler, and reused trade proto/message objects keep the matching code from allocating per trade (Kafka serialization still allocates a buffer).
-- **PrimitiveOrderMap**: Open-addressed `long → int` map with backward-shift deletion — roughly half the RAM of `Dictionary<long,int>` with tighter probe chains and no tombstones.
+- **Low-Allocation Delivery Tracking**: A generation-checked value-type ticket ring, pooled delivery-report handlers, reused trade messages and reused serialization buffers.
+- **Allocation-Free Order Reading**: `OrderLogReader` polls the Kafka client's own native consumer and decodes protobuf in place. If a future client version changes those internals, it logs a warning and uses the public API, which is correct but allocates; a test fails first.
+- **Duplicate Protection**: Order IDs are unique per account. The last 32,768 to 65,536 finished orders per instrument are remembered, so a resent order is rejected instead of trading twice.
+- **PrimitiveOrderMap**: Open-addressed `(order ID, account ID) → int` map with backward-shift deletion: tight probe chains and no tombstones.
 
 ```csharp
 // Example: Zero-allocation order processing
@@ -148,7 +150,7 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 
 ### 🔥 High Throughput Architecture
 
-- **System.Threading.Channels**: Lock-free producer-consumer queues for order ingestion and trade publishing.
+- **Read-Ahead**: Consumers buffer up to 128 MB and 500,000 messages. With librdkafka's defaults, fetching pauses for a second at 100,000 messages, which capped the engine at about 167,000 orders per second.
 - **Batch Processing**: TradeProcessor accumulates up to 10,000 trades before a bulk database insert.
 - **PostgreSQL Binary COPY**: Uses low-level `BeginBinaryImportAsync` for bulk writes, bypassing EF Core overhead.
 - **Kafka Optimization**:
@@ -164,19 +166,21 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 ### 🛡️ Resilience & Reliability
 
 - **WaitForBrokerReady**: Health checks ensure Kafka is fully initialized before service startup.
-- **Topic Auto-Creation**: `EnsureTopicExistsAsync` creates six-partition topics with transient-error retry.
+- **Topic Auto-Creation**: `EnsureTopicExistsAsync` creates six-partition topics with transient-error retry. They get one replica per broker, up to three; with three, a write needs two. Existing topics are never changed.
 - **Delivery-Confirmed Offsets**: A contiguous per-partition watermark advances only after every trade from an order receives a successful broker delivery report. A permanent failure blocks that partition and faults the engine so it restarts from the last consistent snapshot.
 - **Atomic OrderBook Snapshots**: Every 100,000 orders or 5 seconds the matching thread copies book state and watermark offsets into a buffer; a pool thread waits up to 10 s for the covered trades to be delivery-confirmed, then writes, fsyncs and atomically renames the file. Kafka seeks to `snapshotOffset + 1` on replay.
-- **Snapshot Source Verification**: Before matching starts, the snapshot is checked against the `orders` topic ID and watermarks. A snapshot of a recreated topic is moved to `*.stale`; if its replay position no longer exists, the service stops so an operator can decide.
+- **Explicit Partition Assignment**: The engine reads every partition itself instead of joining a consumer group, so no partition can move to an instance with empty books, and a restart after a crash does not wait for the old session to expire. A lock file refuses a second engine on the same snapshot directory. It does not stop a second engine that uses another directory.
+- **Snapshot Source Verification**: Before matching starts, the snapshot is checked against the `orders` topic ID and watermarks. A snapshot of a recreated topic is moved to `*.stale`. If orders are missing, or the snapshot itself is, the service stops so an operator can decide (see [Recovery](#recovery)).
+- **Durable gRPC Orders**: gRPC orders are written to the `orders` topic and acknowledged only after the engine has read them back and executed them.
 - **Coordinated Shutdown**: KafkaWorker (registered last) stops first, completes the order channel, and waits for the matching core to drain before committing and closing. TradeProcessor grants a 10-second flush grace period before committing offsets.
 - **Transient-Only Retries**: PostgreSQL retries only socket/transient `NpgsqlException`; permanent SQL errors fail fast.
 - **Real Health Probes**: `/health` and `/alive` are mapped in all environments; readiness checks verify Kafka metadata, PostgreSQL `SELECT 1` and Redis PING.
 - **Shared Kafka Security**: SASL/SCRAM and TLS settings come from `Kafka:*` configuration and are applied to every producer, consumer and admin client. Incomplete or unknown settings stop the service instead of falling back to plaintext.
 - **Stream DoS Protection**: Each gRPC stream permits at most 16,384 in-flight orders, so a client that stops reading throttles only itself. Messages are limited to 4 KB, order shape is validated, and each client is throttled to `Engine:MaxOrdersPerSecondPerClient`.
 - **IDOR Protection**: When JWT auth is enabled, `AccountId` is bound to the authenticated `account_id` claim; a mismatched client-supplied account is rejected with `PermissionDenied`. A cancel only succeeds for the account that placed the order.
-- **Edge Rate Limiting**: The gRPC endpoint and SignalR hub use a per-IP token bucket (200/s), and requests share a per-IP concurrency cap (64) that health probes skip. Behind a reverse proxy, list its addresses in `ForwardedHeaders:KnownProxies` so limits apply to real client IPs.
+- **Edge Rate Limiting**: The gRPC endpoint and SignalR hub use a per-IP token bucket (200/s), and requests share a per-IP concurrency cap (64 for the engine, 1,000 for the Gateway because every open page holds one) that health probes skip. Change them with `RateLimiting:RequestsPerSecondPerIp` and `RateLimiting:MaxConcurrentPerIp`. Behind a reverse proxy, list its addresses in `ForwardedHeaders:KnownProxies` so limits apply to real client IPs.
 - **Browser Headers**: The Gateway sends `nosniff`, `Referrer-Policy: no-referrer` and a CSP restricting framing, `<base>` and plugins. It does not restrict scripts, because `index.html` uses inline script and style.
-- **Snapshot Integrity**: Snapshots carry a SHA-256 checksum that detects corruption (not tampering, so protect the directory). An unreadable file is moved to `*.stale` and the service starts with empty books.
+- **Snapshot Integrity**: Snapshots carry a SHA-256 checksum that detects corruption (not tampering, so protect the directory). An unreadable file is moved to `*.stale` and treated like a missing snapshot.
 - **Memory Safety**: Checked price-range arithmetic and `Debug.Assert` bounds/double-free guards in `OrderPool`. Each instrument holds up to 500,000 resting orders by default (`Engine:OrderPoolSize`); pool memory pages are touched only as slots are used.
 
 ### 📊 Observability (OpenTelemetry)
@@ -206,6 +210,18 @@ Medians of repeated runs on .NET 11, with a stub producer or a single local Kafk
 
 *Measured 2026-11-29 on an Intel Core i7-12700H (14C/20T), Windows 11 Pro, .NET 11.0.0. See [BENCHMARKS.md](BENCHMARKS.md) for the .NET 10 comparison and how to reproduce.*
 
+### Kafka to Kafka
+
+2,000,000 orders read from Kafka, matched, and 888,389 trades written back, on a 4-vCPU cloud container shared with the broker. Medians of three alternating runs:
+
+| | Before | After |
+|---|---:|---:|
+| Orders per second | 165,600 | 433,100 (388,800–476,900) |
+| Allocated per order | 1,047 B | 176 B |
+| Total GC pause | 515 ms | 117 ms |
+
+The table above was measured before these changes on another machine and has not been repeated there.
+
 ## 📦 Project Structure
 
 ```
@@ -231,12 +247,15 @@ FalconFX/
 │   │   ├── InstrumentCatalog.cs    # Price bands, risk limits, capacity
 │   │   ├── SnapshotStore.cs        # Snapshot format + atomic persistence
 │   │   ├── KafkaWorker.cs          # Consumer, offset drain, coordinated shutdown
+│   │   ├── OrderLogReader.cs       # Allocation-free Kafka reads
+│   │   ├── OrderQueue.cs           # Lock-free queue into the matching thread
+│   │   ├── CompletedOrders.cs      # Memory of finished order IDs
 │   │   ├── OrderBook.cs            # Matching, O(1) cancel, STP, snapshot I/O
 │   │   ├── PriceLevelBitset.cs     # O(1) best bid/ask
 │   │   ├── DeliveryWatermarkTracker.cs
 │   │   ├── Services/               # gRPC ingestion + pre-trade risk
 │   │   └── Models/                 # Order, OrderEnvelope, OrderNode structs
-│   ├── FalconFX.Protos/            # trading.proto (bidi streaming)
+│   ├── FalconFX.Protos/            # trading.proto, in-place decoders, trade IDs
 │   └── FalconFX.TradeProcessor/    # Kafka → PostgreSQL → Redis pipeline
 │       ├── Worker.cs
 │       └── Data/TradeDbContext.cs
@@ -270,7 +289,8 @@ FalconFX/
 - Links sampled upstream traces into a batch consumer span.
 
 #### 4. **Gateway** (Real-time Delivery)
-- Subscribes to Redis `market_updates`, coalesces by symbol and broadcasts to its own SignalR clients. Every instance receives every Redis message, so there is no SignalR backplane (it would deliver duplicates).
+- Sends the latest stored prices to every client that connects.
+- Subscribes to Redis `market_updates` in order, coalesces by symbol and broadcasts to its own SignalR clients. Every instance receives every Redis message, so there is no SignalR backplane (it would deliver duplicates).
 - Uses an instance-scoped symbol pool (no cross-test static state).
 - Protects `/markethub` with JWT when `Auth:Authority` is configured; Development remains anonymous for local clients.
 
@@ -328,7 +348,7 @@ Watch for these log messages indicating successful startup:
 ✅ Topic 'orders' created with 6 partitions and a 10MB payload limit.
 ✅ Topic 'trades' created with 6 partitions and a 10MB payload limit.
 Matching Engine Starting...
-🚀 Kafka Consumer Loop Started. Subscribed to 'orders'.
+🚀 Kafka Consumer Loop Started. Reading all partitions of 'orders'.
 TradeProcessor Worker starting...
 Trade Processor Started. Listening to topic 'trades'...
 STATS: Processed: 300,000 | Risk Rejected: 0 | Book Rejected: 0 | Matches: 150,000
@@ -371,6 +391,26 @@ Each instrument has its own book and risk policy (see `InstrumentCatalog`): EURU
 
 A snapshot is attempted every 100,000 orders or 5 seconds and is not written while the covered deliveries are unconfirmed or faulted. The directory is set by `Engine:SnapshotDirectory` / `FALCONFX_SNAPSHOT_DIR` (mount a persistent volume there in production) and defaults to the service binary directory. A snapshot is only usable while the Kafka log it refers to survives, so outside benchmark mode AppHost keeps Kafka and PostgreSQL on data volumes. `BENCHMARK_MODE=true` disables snapshots and uses ephemeral infrastructure so benchmark `TRUNCATE` can never touch developer data.
 
+### Recovery
+
+| Situation | What happens |
+|---|---|
+| Crash or `kill -9` | The engine continues from the snapshot. Repeated trades have identical IDs and are stored once. |
+| Snapshot missing or unreadable, orders were processed before | The engine stops. Restore the snapshot, or set `Engine:MissingSnapshot`. |
+| `Engine:MissingSnapshot=Replay` | Rebuilds the books from the first order. Needs a topic whose oldest orders have not been deleted. |
+| `Engine:MissingSnapshot=StartEmpty` | Continues after the last committed order. All resting orders are lost. AppHost uses this for local development. |
+
+Set the policy for one start and remove it afterwards.
+
+Rules the design depends on:
+
+- A symbol lives in exactly one partition. **Do not add partitions to an `orders` topic that is in use**: symbols would move while old orders are still unread.
+- A trade ID holds partition, offset and fill number (8, 41 and 14 bits). Consumers must treat (`log_id`, `id`) as the key.
+- A gRPC acknowledgement with reason 200 means the order was not accepted by the log. With 201 the outcome is unknown and the order may still execute: resend it **with the same order ID**.
+- gRPC orders and cancels need a symbol.
+
+**Upgrading from an earlier version:** stop every old TradeProcessor and engine first. The new TradeProcessor adds three columns and replaces the unique index on `TradeId` with one on (`LogId`, `TradeId`). Old snapshots are still read. Do not use `Replay` across the upgrade: older trades are stored with `LogId` 0 and would be inserted again.
+
 ### Engine Settings
 
 | Key (or alias) | Default | Meaning |
@@ -378,7 +418,11 @@ A snapshot is attempted every 100,000 orders or 5 seconds and is not written whi
 | `Engine:ShardCount` (`FALCONFX_SHARD_COUNT`) | 1 | Matching threads; above 1 also needs `Engine:AllowVolatileSharding` |
 | `Engine:AllowVolatileSharding` | false | Accept sharding without snapshots |
 | `Engine:PinCore` (`FALCONFX_PIN_CORE`) | -1 | First CPU to pin to; -1 leaves scheduling to the OS |
-| `Engine:NodeId` (`FALCONFX_NODE_ID`) | 0 | Snowflake node ID for trade IDs |
+| `Engine:NodeId` (`FALCONFX_NODE_ID`) | 0 | Snowflake node ID for trades of in-process orders (tests, benchmarks) |
+| `Engine:MissingSnapshot` | Stop | `Stop`, `Replay` or `StartEmpty`, see [Recovery](#recovery) |
+| `Engine:CompletedOrderWindow` | 32,768 | Finished orders remembered at least per instrument; 0 disables duplicate protection for them |
+| `Kafka:ReplicationFactor` | brokers, at most 3 | Replicas of topics the services create |
+| `Kafka:MinInSyncReplicas` | replicas − 1, at least 1 | Replicas that must confirm a write |
 | `Engine:SnapshotDirectory` (`FALCONFX_SNAPSHOT_DIR`) | binary directory | Where snapshots are kept |
 | `Engine:QueueCapacity` | 65,536 | Inbound orders per shard before back-pressure |
 | `Engine:OrderPoolSize` | 500,000 per instrument | Maximum resting orders per instrument |
@@ -386,7 +430,7 @@ A snapshot is attempted every 100,000 orders or 5 seconds and is not written whi
 
 Environment variables use `__` for `:` (for example `Engine__QueueCapacity`). Unparsable values stop the service. A larger queue absorbs bigger bursts at the cost of memory. HTTP edge limits default to 200 tokens/s and 64 concurrent requests per client IP.
 
-Sharded mode is safe for concurrent matching: each `MatchingShard` owns its channel, signal, thread, instruments, reusable trade objects, snapshot clock and counters. Delivery tickets are created by the Kafka consumer in strict partition order and carried in the envelope; a cancel in sharded mode must include its symbol so it can be routed to the owning shard. Matching-thread callbacks only do a non-blocking write to the stream's acknowledgement channel, so a client disconnect cannot block or fault the matching thread. Ring-buffer tickets store a monotonic sequence rather than a masked index, so replies stay valid across wrap-around and resize.
+Sharded mode is safe for concurrent matching: each `MatchingShard` owns its queue, thread, instruments, reusable trade objects, snapshot clock and counters. Delivery tickets are created by the Kafka consumer in strict partition order and carried in the envelope; a cancel in sharded mode must include its symbol so it can be routed to the owning shard. Matching-thread callbacks only do a non-blocking write to the stream's acknowledgement channel, so a client disconnect cannot block or fault the matching thread. Ring-buffer tickets store a monotonic sequence rather than a masked index, so replies stay valid across wrap-around and resize.
 
 ### Trade Processor Batch Size
 
@@ -414,7 +458,7 @@ dotnet test tests/FalconFX.TradeProcessor.Tests/FalconFX.TradeProcessor.Tests.cs
 
 Integration and chaos tests (`tests/FalconFX.IntegrationTests`) boot real Kafka/PostgreSQL/Redis containers through Aspire or Testcontainers and **require a healthy Docker daemon**. Without Docker they fail during `app.StartAsync()` with `Container runtime 'docker' was found but appears to be unhealthy`; this is an environment limitation, not a code failure.
 
-**Current verification (Docker daemon running): 110/110 passed, 0 failed, 0 skipped** in Debug, Release, and Release with `FALCONFX_SHARD_COUNT=3`. Compatibility: .NET SDK 11.0.100, Aspire 17.0.0, Docker Engine 29.9.3, Windows 11.
+CI runs all of them on every pull request, together with a check for packages with known vulnerabilities.
 
 Some AppHost tests use the development data volumes unless `BENCHMARK_MODE=true` is set. To leave those volumes untouched, set it for the integration project, excluding `KafkaIntegrationTests` (the flag keeps MarketMaker idle), and run that class separately without it:
 
@@ -427,7 +471,7 @@ dotnet test --project $P --filter-class $K
 
 Notes on determinism:
 - `BENCHMARK_MODE=true` makes AppHost use ephemeral infrastructure and propagates the flag to MatchingEngine, which disables on-disk snapshots. This prevents a snapshot left in the service's bin folder from seeking past fresh Kafka offsets on the next E2E run.
-- Timing-sensitive stress tests (1M orders < 200 ms, 500k parses < 300 ms) use a best-of-three measurement to reduce false failures from CPU contention; they can still fail occasionally on a busy machine.
+- Timing-sensitive stress tests (500k fills < 200 ms, 500k parses < 300 ms) use the best of up to ten measurements to reduce false failures from CPU contention; they can still fail occasionally on a busy machine.
 
 To generate xUnit v3 TRX reports, use the MTP reporter option:
 
@@ -446,6 +490,8 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ Redis-after-commit, transient retry, per-symbol pooling/coalescing
 - ✅ Primitive order map (collisions/backward-shift/churn), ring-buffer growth/wrap-around and FIFO advancement
 - ✅ gRPC abort with queued orders, late delivery callbacks, wrap-around ring growth with non-zero head, sharded-mode matching/drain cleanup
+- ✅ Identical trades after replay, missing-snapshot policy, acknowledged gRPC orders surviving the loss of engine state
+- ✅ Wire decoders against the official protobuf parser, lock-free queue with concurrent producers
 - ✅ Snapshot restore, quarantine and delivery waiting; engine restart against a real broker
 - ✅ Cancel ownership, order validation, gRPC back-pressure and rate limiting, fail-closed Kafka security
 - ✅ No per-order allocation on the matching thread (stub producer)

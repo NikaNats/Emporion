@@ -35,6 +35,7 @@ public sealed class RedisSubscriber : BackgroundService
     private readonly ConcurrentDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> _symbolLookup;
     private int _pooledSymbolCount;
 
+    private readonly LatestPrices _latestPrices;
     private readonly IConfiguration _config;
     private readonly IHubContext<MarketHub, IMarketClient> _hubContext;
     private readonly ILogger<RedisSubscriber> _logger;
@@ -52,8 +53,10 @@ public sealed class RedisSubscriber : BackgroundService
         ILogger<RedisSubscriber> logger,
         IConnectionMultiplexer redis,
         IHubContext<MarketHub, IMarketClient> hubContext,
-        IConfiguration config)
+        IConfiguration config,
+        LatestPrices? latestPrices = null)
     {
+        _latestPrices = latestPrices ?? new LatestPrices();
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _redis = redis ?? throw new ArgumentNullException(nameof(redis));
         _hubContext = hubContext ?? throw new ArgumentNullException(nameof(hubContext));
@@ -72,12 +75,21 @@ public sealed class RedisSubscriber : BackgroundService
         var channel = RedisChannel.Literal("market_updates");
         _logger.LogListeningToRedisChannel("market_updates");
 
-        await subscriber.SubscribeAsync(channel, (_, message) => ProcessMessage(message))
-            .ConfigureAwait(false);
+        var broadcastTask = Task.Run(() => SignalRBroadcastLoopAsync(stoppingToken), CancellationToken.None);
 
         try
         {
-            var broadcastTask = Task.Run(() => SignalRBroadcastLoopAsync(stoppingToken), CancellationToken.None);
+            // Plain callbacks may run concurrently, so an older price could overwrite a newer one.
+            // A message queue delivers them one at a time in the order Redis sent them.
+            var queue = await subscriber.SubscribeAsync(channel).WaitAsync(stoppingToken).ConfigureAwait(false);
+            queue.OnMessage(message => ProcessMessage(message.Message));
+
+            // After subscribing, so no update falls between the stored and the live prices.
+            await LoadStoredPricesAsync(stoppingToken).ConfigureAwait(false);
+            await broadcastTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
             await broadcastTask.ConfigureAwait(false);
         }
         finally
@@ -90,6 +102,32 @@ public sealed class RedisSubscriber : BackgroundService
             {
                 // Best-effort subscription cleanup during teardown
             }
+        }
+    }
+
+    /// <summary>Reads the last price of every symbol that TradeProcessor keeps in Redis.</summary>
+    private async Task LoadStoredPricesAsync(CancellationToken token)
+    {
+        const string prefix = "ticker:";
+        try
+        {
+            var database = _redis.GetDatabase();
+            foreach (var server in _redis.GetServers())
+            {
+                if (!server.IsConnected || server.IsReplica) continue;
+
+                await foreach (var key in server.KeysAsync(pattern: prefix + "*")
+                                   .WithCancellation(token).ConfigureAwait(false))
+                {
+                    var value = await database.StringGetAsync(key).ConfigureAwait(false);
+                    if (value.TryParse(out long price)) _latestPrices.Add(key.ToString()[prefix.Length..], price);
+                }
+            }
+        }
+        catch (RedisException ex)
+        {
+            // Only the first prices are missing; live updates are unaffected.
+            _logger.LogStoredPricesUnavailable(ex.Message);
         }
     }
 
@@ -155,6 +193,8 @@ public sealed class RedisSubscriber : BackgroundService
                 _queuedSymbols.TryRemove(symbol, out _);
                 if (!_dirtyPrices.TryRemove(symbol, out var price)) continue;
 
+                _latestPrices.Update(symbol, price);
+
                 try
                 {
                     await _hubContext.Clients.All.ReceiveMarketUpdate(symbol, price)
@@ -191,4 +231,7 @@ internal static partial class RedisSubscriberLogExtensions
 
     [LoggerMessage(EventId = 413, Level = LogLevel.Warning, Message = "SignalR broadcast failed: {Message}")]
     public static partial void LogBroadcastFailure(this ILogger logger, string message);
+
+    [LoggerMessage(EventId = 414, Level = LogLevel.Warning, Message = "Stored prices could not be read: {Message}")]
+    public static partial void LogStoredPricesUnavailable(this ILogger logger, string message);
 }

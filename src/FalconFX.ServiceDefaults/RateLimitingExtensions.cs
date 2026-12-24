@@ -17,12 +17,19 @@ public static class RateLimitingExtensions
     /// <summary>
     ///     Per-client-IP edge limits on HTTP requests. A long-lived stream counts as one request,
     ///     so message-level limits must be applied by the stream handler itself.
+    ///     <c>RateLimiting:RequestsPerSecondPerIp</c> and <c>RateLimiting:MaxConcurrentPerIp</c>
+    ///     override the defaults.
     /// </summary>
     public static WebApplicationBuilder AddFalconRateLimiting(
         this WebApplicationBuilder builder,
         int permitLimitPerSecond = 200,
         int maxConcurrentPerIp = 64)
     {
+        permitLimitPerSecond = ReadPositive(builder.Configuration, "RateLimiting:RequestsPerSecondPerIp")
+                               ?? permitLimitPerSecond;
+        maxConcurrentPerIp = ReadPositive(builder.Configuration, "RateLimiting:MaxConcurrentPerIp")
+                             ?? maxConcurrentPerIp;
+
         builder.Services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -58,6 +65,14 @@ public static class RateLimitingExtensions
 
         return builder;
     }
+
+    private static int? ReadPositive(IConfiguration configuration, string key)
+        => configuration.GetValue<int?>(key) switch
+        {
+            null => null,
+            <= 0 => throw new InvalidOperationException($"{key} must be positive."),
+            { } value => value
+        };
 
     /// <summary>
     ///     Restores the real client IP behind a reverse proxy so every client gets its own limit.

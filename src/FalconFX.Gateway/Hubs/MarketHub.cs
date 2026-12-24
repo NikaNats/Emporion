@@ -12,15 +12,22 @@ public sealed class MarketHub : Hub<IMarketClient>
 {
     private readonly ILogger<MarketHub> _logger;
 
-    public MarketHub(ILogger<MarketHub> logger)
+    private readonly LatestPrices? _latestPrices;
+
+    public MarketHub(ILogger<MarketHub> logger, LatestPrices? latestPrices = null)
     {
         _logger = logger;
+        _latestPrices = latestPrices;
     }
 
     public override async Task OnConnectedAsync()
     {
         await base.OnConnectedAsync();
         _logger.LogClientConnected(Context.ConnectionId);
+
+        if (_latestPrices is null) return;
+        foreach (var (symbol, price) in _latestPrices.All)
+            await Clients.Caller.ReceiveMarketUpdate(symbol, price);
     }
 
     public override async Task OnDisconnectedAsync(Exception? exception)

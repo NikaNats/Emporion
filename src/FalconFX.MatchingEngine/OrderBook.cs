@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using FalconFX.MatchingEngine.Models;
@@ -23,13 +24,21 @@ public enum OrderResult : byte
 /// </summary>
 public sealed class OrderBook
 {
+    public const int DefaultCompletedOrderWindow = 32_768;
+
     // Price level heads/tails stored in dense arrays for O(1) indexing
     private readonly (int Head, int Tail)[] _asks;
     private readonly (int Head, int Tail)[] _bids;
     private readonly long _minPrice;
 
-    // Pre-sized at construction: no dictionary growth allocations on the trading path.
+    // Pre-sized at construction: no dictionary growth allocations on the trading path. Holds the
+    // pool index of every resting order.
     private readonly PrimitiveOrderMap _orderIndex;
+
+    private readonly CompletedOrders _completed;
+
+    /// <summary>ID, account, price and quantity (8 bytes each) and side (1 byte).</summary>
+    private const int SnapshotNodeSize = 33;
 
     private readonly OrderPool _pool;
     private readonly int _priceLevels;
@@ -50,12 +59,20 @@ public sealed class OrderBook
     ///     Initializes an OrderBook supporting price levels from minPrice to maxPrice.
     ///     Default price range supports simulation ticks [90..110].
     /// </summary>
-    public OrderBook(int poolSize = 100_000)
-        : this(90, 110, poolSize)
+    public OrderBook(int poolSize = 100_000, int completedOrderWindow = DefaultCompletedOrderWindow)
+        : this(90, 110, poolSize, completedOrderWindow)
     {
     }
 
-    public OrderBook(long minPrice, long maxPrice, int poolSize = 100_000)
+    /// <param name="minPrice">Lowest accepted price.</param>
+    /// <param name="maxPrice">Highest accepted price.</param>
+    /// <param name="poolSize">Maximum number of resting orders.</param>
+    /// <param name="completedOrderWindow">
+    ///     How many finished orders are remembered at least (up to twice as many), so that a resent order is rejected as a duplicate
+    ///     instead of trading a second time. 0 remembers none.
+    /// </param>
+    public OrderBook(long minPrice, long maxPrice, int poolSize = 100_000,
+        int completedOrderWindow = DefaultCompletedOrderWindow)
     {
         if (minPrice >= maxPrice)
             throw new ArgumentOutOfRangeException(nameof(minPrice), "minPrice must be less than maxPrice.");
@@ -70,6 +87,7 @@ public sealed class OrderBook
         _asks = new (int Head, int Tail)[_priceLevels];
         _bids = new (int Head, int Tail)[_priceLevels];
         _orderIndex = new PrimitiveOrderMap(poolSize);
+        _completed = new CompletedOrders(completedOrderWindow);
 
         if (_priceLevels <= PriceLevelBitset.MaxPriceLevels)
         {
@@ -92,15 +110,18 @@ public sealed class OrderBook
     ///     Matches opposite orders or adds remaining quantity to book. Zero heap allocations.
     ///     <paramref name="timestampTicks" /> is supplied by the caller so the matching core never
     ///     reads the wall clock inside the hot loop (deterministic + faster).
+    ///     <paramref name="onSelfTradeCancel" /> receives the ID of every resting order that is
+    ///     cancelled because it belongs to the incoming order's account.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public OrderResult ProcessOrder(Order incomingOrder, TradeCallback onTrade, long timestampTicks = 0)
+    public OrderResult ProcessOrder(Order incomingOrder, TradeCallback onTrade, long timestampTicks = 0,
+        Action<long>? onSelfTradeCancel = null)
     {
         if (incomingOrder.RemainingQuantity <= 0 ||
             (incomingOrder.Side != OrderSide.Buy && incomingOrder.Side != OrderSide.Sell))
             return OrderResult.Rejected_InvalidOrder;
 
-        if (_orderIndex.ContainsKey(incomingOrder.Id))
+        if (IsKnown(incomingOrder.Id, incomingOrder.AccountId))
             return OrderResult.Rejected_DuplicateOrderId;
 
         // Only Market bypasses limit-price checks. IOC respects the limit and simply
@@ -143,9 +164,11 @@ public sealed class OrderBook
             // an order from the same account. AccountId == 0 means STP is disabled.
             if (makerAccountId != 0 && makerAccountId == incomingOrder.AccountId)
             {
-                _orderIndex.Remove(makerId, out _);
                 RemoveNode(oppositeBook, bestIndex, headIdx, !isBuy);
                 _pool.Return(headIdx);
+                _orderIndex.Remove(makerId, makerAccountId, out _);
+                _completed.Add(makerId, makerAccountId);
+                onSelfTradeCancel?.Invoke(makerId);
                 continue;
             }
 
@@ -154,7 +177,8 @@ public sealed class OrderBook
             // Trigger Trade Execution Callback
             LastTradedPrice = bestPrice;
             matchedAny = true;
-            onTrade(new Trade(bestPrice, tradeQuantity, makerId, incomingOrder.Id, timestampTicks));
+            onTrade(new Trade(bestPrice, tradeQuantity, makerId, incomingOrder.Id, timestampTicks,
+                makerAccountId, incomingOrder.AccountId));
 
             incomingOrder.RemainingQuantity -= tradeQuantity;
             makerOrder.Quantity -= tradeQuantity;
@@ -162,20 +186,27 @@ public sealed class OrderBook
             // If Maker Order fully filled -> Remove node from list and return index to pool
             if (makerOrder.Quantity == 0)
             {
-                _orderIndex.Remove(makerId, out _);
                 RemoveNode(oppositeBook, bestIndex, headIdx, !isBuy);
                 _pool.Return(headIdx);
+                _orderIndex.Remove(makerId, makerAccountId, out _);
+                _completed.Add(makerId, makerAccountId);
             }
         }
 
         // Market and IOC orders never rest: any unfilled remainder is simply cancelled.
         if (incomingOrder.RemainingQuantity > 0 &&
             incomingOrder.ExecutionType == OrderExecutionType.Limit)
-            if (!AddToBook(in incomingOrder, priceIndex))
-                return matchedAny
-                    ? OrderResult.PartiallyFilled_PoolExhausted
-                    : OrderResult.Rejected_PoolExhausted;
+        {
+            if (AddToBook(in incomingOrder, priceIndex)) return OrderResult.Success;
 
+            // Nothing happened to an order that could not even trade, so its ID stays usable.
+            if (!matchedAny) return OrderResult.Rejected_PoolExhausted;
+
+            _completed.Add(incomingOrder.Id, incomingOrder.AccountId);
+            return OrderResult.PartiallyFilled_PoolExhausted;
+        }
+
+        _completed.Add(incomingOrder.Id, incomingOrder.AccountId);
         return OrderResult.Success;
     }
 
@@ -184,30 +215,23 @@ public sealed class OrderBook
     ///     account owns the resting order. A foreign order is reported exactly like a missing one,
     ///     so callers cannot probe for other accounts' order ids.
     /// </summary>
-    public bool CancelOrder(long orderId, long accountId)
-        => _orderIndex.TryGetValue(orderId, out var nodeIdx) &&
-           _pool.Get(nodeIdx).AccountId == accountId &&
-           CancelOrder(orderId);
-
-    /// <summary>
-    ///     O(1) cancellation of a resting order by id with no ownership check. Requests coming from
-    ///     a client must use <see cref="CancelOrder(long, long)" />.
-    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool CancelOrder(long orderId)
+    public bool CancelOrder(long orderId, long accountId = 0)
     {
-        if (!_orderIndex.Remove(orderId, out var nodeIdx))
-            return false;
+        if (!_orderIndex.Remove(orderId, accountId, out var nodeIdx)) return false;
 
         ref var node = ref _pool.Get(nodeIdx);
         var isBid = node.Side == (byte)OrderSide.Buy;
-        var book = isBid ? _bids : _asks;
-        var priceIndex = node.PriceIndex;
-
-        RemoveNode(book, priceIndex, nodeIdx, isBid);
+        RemoveNode(isBid ? _bids : _asks, node.PriceIndex, nodeIdx, isBid);
         _pool.Return(nodeIdx);
+        _completed.Add(orderId, accountId);
         return true;
     }
+
+    /// <summary>The order rests in the book, or finished recently. IDs are unique per account.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsKnown(long orderId, long accountId)
+        => _orderIndex.ContainsKey(orderId, accountId) || _completed.Contains(orderId, accountId);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool AddToBook(in Order order, int priceIndex)
@@ -231,7 +255,7 @@ public sealed class OrderBook
         node.Next = -1;
         node.Prev = -1;
 
-        _orderIndex.Set(order.Id, nodeIdx);
+        _orderIndex.Set(order.Id, nodeIdx, order.AccountId);
 
         if (level.Head == -1)
         {
@@ -351,56 +375,79 @@ public sealed class OrderBook
 
     private void WriteSide((int Head, int Tail)[] book, PriceLevelBitset? bits, BinaryWriter writer)
     {
-        var activeCount = 0;
+        // The count is patched in afterwards, so the order lists are walked only once.
+        writer.Flush();
+        var stream = writer.BaseStream;
+        var countPosition = stream.Position;
+        writer.Write(0);
 
-        if (bits is not null)
+        const int nodesPerChunk = 128;
+        Span<byte> chunk = stackalloc byte[SnapshotNodeSize * nodesPerChunk];
+        var used = 0;
+        var count = 0;
+
+        // Only populated levels are visited: scanning every slot would stall the matching thread.
+        for (var level = NextLevel(book, bits, 0); level != -1; level = NextLevel(book, bits, level + 1))
+        for (var index = book[level].Head; index != -1;)
         {
-            // Touch only populated levels (~1.5K words in L1) instead of scanning millions
-            // of empty array slots on the matching thread.
-            bits.ForEachSetIndexAscending(i =>
-            {
-                var idx = book[i].Head;
-                while (idx != -1)
-                {
-                    activeCount++;
-                    idx = _pool.Get(idx).Next;
-                }
-            });
-        }
-        else
-        {
-            for (var i = 0; i < _priceLevels; i++)
-            {
-                var idx = book[i].Head;
-                while (idx != -1)
-                {
-                    activeCount++;
-                    idx = _pool.Get(idx).Next;
-                }
-            }
+            ref var node = ref _pool.Get(index);
+            var target = chunk.Slice(used, SnapshotNodeSize);
+            BinaryPrimitives.WriteInt64LittleEndian(target, node.Id);
+            BinaryPrimitives.WriteInt64LittleEndian(target[8..], node.AccountId);
+            BinaryPrimitives.WriteInt64LittleEndian(target[16..], node.Price);
+            BinaryPrimitives.WriteInt64LittleEndian(target[24..], node.Quantity);
+            target[32] = node.Side;
+
+            count++;
+            index = node.Next;
+            used += SnapshotNodeSize;
+            if (used < chunk.Length) continue;
+
+            writer.Write(chunk);
+            used = 0;
         }
 
-        writer.Write(activeCount);
-
-        if (bits is not null)
-            bits.ForEachSetIndexAscending(i => WriteLevel(book, i, writer));
-        else
-            for (var i = 0; i < _priceLevels; i++)
-                WriteLevel(book, i, writer);
+        writer.Write(chunk[..used]);
+        writer.Flush();
+        var end = stream.Position;
+        stream.Position = countPosition;
+        writer.Write(count);
+        writer.Flush();
+        stream.Position = end;
     }
 
-    private void WriteLevel((int Head, int Tail)[] book, int priceIndex, BinaryWriter writer)
+    private int NextLevel((int Head, int Tail)[] book, PriceLevelBitset? bits, int from)
     {
-        var idx = book[priceIndex].Head;
-        while (idx != -1)
+        if (bits is not null) return bits.FindNext(from);
+
+        for (var i = from; i < _priceLevels; i++)
+            if (book[i].Head != -1)
+                return i;
+
+        return -1;
+    }
+
+    /// <summary>Writes the remembered finished orders, oldest first.</summary>
+    public void WriteCompletedOrders(BinaryWriter writer)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+
+        _completed.Write(writer);
+    }
+
+    /// <summary>Call after <see cref="LoadSnapshot" />. A smaller window keeps the newest entries.</summary>
+    public void LoadCompletedOrders(BinaryReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+
+        var count = reader.ReadInt32();
+        for (var i = 0; i < count; i++)
         {
-            ref var node = ref _pool.Get(idx);
-            writer.Write(node.Id);
-            writer.Write(node.AccountId);
-            writer.Write(node.Price);
-            writer.Write(node.Quantity);
-            writer.Write(node.Side);
-            idx = node.Next;
+            var orderId = reader.ReadInt64();
+            var accountId = reader.ReadInt64();
+            if (IsKnown(orderId, accountId))
+                throw new InvalidDataException($"Snapshot lists order {orderId} twice.");
+            _completed.Add(orderId, accountId);
         }
     }
 
@@ -429,7 +476,7 @@ public sealed class OrderBook
 
             // A partial restore would silently drop resting orders, so any bad entry fails the load.
             if ((ulong)priceOffset >= (ulong)_priceLevels || quantity <= 0 ||
-                side is not (OrderSide.Buy or OrderSide.Sell) || _orderIndex.ContainsKey(id) ||
+                side is not (OrderSide.Buy or OrderSide.Sell) || _orderIndex.ContainsKey(id, accountId) ||
                 !AddToBook(new Order(id, side, price, quantity, accountId), (int)priceOffset))
                 throw new InvalidDataException(
                     $"Snapshot order {id} cannot be restored (price {price}, quantity {quantity}).");
@@ -440,6 +487,7 @@ public sealed class OrderBook
     {
         _pool.Reset();
         _orderIndex.Clear();
+        _completed.Clear();
         _bidBits?.Reset();
         _askBits?.Reset();
         Array.Fill(_bids, (-1, -1));

@@ -1,4 +1,5 @@
 using Confluent.Kafka;
+using FalconFX.Protos;
 using FalconFX.ServiceDefaults;
 using FalconFX.TradeProcessor.Data;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
@@ -17,7 +18,7 @@ internal static class TradeProcessorRegistration
         builder.AddServiceDefaults();
 
         // 1. Configure High-Throughput Kafka Consumer
-        builder.AddKafkaConsumer<Ignore, byte[]>("kafka", settings =>
+        builder.AddKafkaConsumer<Ignore, TradeMessage>("kafka", settings =>
         {
             settings.Config.GroupId = "trade-processor-group";
             settings.Config.AutoOffsetReset = AutoOffsetReset.Earliest;
@@ -25,11 +26,15 @@ internal static class TradeProcessorRegistration
             settings.Config.AutoCommitIntervalMs = 1000;
             settings.Config.EnableAutoOffsetStore = false;
             settings.Config.FetchMinBytes = 1; // Zero fetch delay
-            settings.Config.FetchMaxBytes = 10_000_000; // 10MB batch capacity
+            settings.Config.ApplyHighThroughputFetch();
+            settings.Config.SessionTimeoutMs = 10_000; // a crashed instance's partitions move after 10 s
+            settings.Config.HeartbeatIntervalMs = 3_000;
+            settings.Config.ConsumeResultFields =
+                KafkaTracing.IsEnabled(builder.Configuration) ? "topic,headers" : "topic";
             settings.Config.MaxPollIntervalMs = 300000;
             settings.Config.SocketTimeoutMs = 30000;
             settings.Config.ApplyKafkaSecurity(builder.Configuration);
-        });
+        }, consumerBuilder => consumerBuilder.SetValueDeserializer(new TradeMessageDeserializer(new SymbolCache())));
 
         // 2. Configure PostgreSQL
         var tradeDbConnectionString = builder.Configuration.GetConnectionString("trade-db")

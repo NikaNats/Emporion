@@ -29,4 +29,8 @@
 		<PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
 	</ItemGroup>
 
+	<ItemGroup>
+		<InternalsVisibleTo Include="FalconFX.MatchingEngine.Tests" />
+	</ItemGroup>
+
 </Project>

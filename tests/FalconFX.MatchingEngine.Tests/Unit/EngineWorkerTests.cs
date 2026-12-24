@@ -12,7 +12,7 @@ public class EngineWorkerTests
     private static void AcknowledgeProduce(IProducer<long, TradeExecuted> producer, Action? onProduce = null)
         => producer
             .When(p => p.Produce(
-                Arg.Any<string>(),
+                Arg.Any<TopicPartition>(),
                 Arg.Any<Message<long, TradeExecuted>>(),
                 Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
             .Do(call =>
@@ -44,7 +44,7 @@ public class EngineWorkerTests
 
         // Assert: Verify Kafka Producer invocation with typed TradeExecuted message
         kafkaProducer.Received(1).Produce(
-            Arg.Is("trades"),
+            Arg.Is<TopicPartition>(p => p.Topic == "trades"),
             Arg.Is<Message<long, TradeExecuted>>(msg =>
                 msg.Value != null &&
                 msg.Value.Price == 100 &&
@@ -67,7 +67,7 @@ public class EngineWorkerTests
         var producedTradeId = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         kafkaProducer
             .When(p => p.Produce(
-                Arg.Any<string>(),
+                Arg.Any<TopicPartition>(),
                 Arg.Any<Message<long, TradeExecuted>>(),
                 Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
             .Do(call =>
@@ -140,7 +140,7 @@ public class EngineWorkerTests
         var produced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         producer
             .When(p => p.Produce(
-                Arg.Any<string>(),
+                Arg.Any<TopicPartition>(),
                 Arg.Any<Message<long, TradeExecuted>>(),
                 Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
             .Do(call =>

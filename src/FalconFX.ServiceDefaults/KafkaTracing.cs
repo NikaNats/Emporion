@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using Confluent.Kafka;
+using Microsoft.Extensions.Configuration;
 
 namespace FalconFX.ServiceDefaults;
 
@@ -11,6 +12,10 @@ namespace FalconFX.ServiceDefaults;
 public static class KafkaTracing
 {
     private static readonly DistributedContextPropagator Propagator = DistributedContextPropagator.Current;
+
+    /// <summary>Trace contexts are only worth reading when this process exports traces.</summary>
+    public static bool IsEnabled(IConfiguration configuration)
+        => !string.IsNullOrWhiteSpace(configuration["OTEL_EXPORTER_OTLP_ENDPOINT"]);
 
     public static void Inject(Activity? activity, Headers headers)
     {

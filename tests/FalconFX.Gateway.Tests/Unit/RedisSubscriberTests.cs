@@ -28,6 +28,10 @@ public class RedisSubscriberTests : IAsyncLifetime
         _redis.GetSubscriber(Arg.Any<object>()).Returns(_subscriberMock);
         _hubContext.Clients.All.Returns(_clientProxy);
 
+        // A ChannelMessageQueue cannot be created by a test: these tests feed ProcessMessage directly.
+        _subscriberMock.SubscribeAsync(Arg.Any<RedisChannel>(), Arg.Any<CommandFlags>())
+            .Returns(new TaskCompletionSource<ChannelMessageQueue>().Task);
+
         _subscriber = new RedisSubscriber(
             NullLogger<RedisSubscriber>.Instance,
             _redis,

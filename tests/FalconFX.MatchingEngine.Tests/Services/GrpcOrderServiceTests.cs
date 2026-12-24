@@ -18,12 +18,12 @@ public class GrpcOrderServiceTests
         var kafkaProducer = Substitute.For<IProducer<long, TradeExecuted>>();
         var engineWorker = new EngineWorker(
             NullLogger<EngineWorker>.Instance, kafkaProducer, enableSnapshot: false);
-        var service = new GrpcOrderService(engineWorker, NullLogger<GrpcOrderService>.Instance);
+        var service = new GrpcOrderService(new InProcessOrderLog(engineWorker), NullLogger<GrpcOrderService>.Instance);
 
         var tradeProduced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         kafkaProducer
             .When(p => p.Produce(
-                Arg.Any<string>(),
+                Arg.Any<TopicPartition>(),
                 Arg.Any<Message<long, TradeExecuted>>(),
                 Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
             .Do(call =>
@@ -67,7 +67,7 @@ public class GrpcOrderServiceTests
             {
                 lock (acks)
                 {
-                    acks.Add(call.Arg<OrderExecutionAck>());
+                    acks.Add(call.Arg<OrderExecutionAck>().Clone());
                     if (acks.Count == 2) twoAcks.TrySetResult();
                 }
 
@@ -86,7 +86,7 @@ public class GrpcOrderServiceTests
         acks.Should().OnlyContain(a => a.Accepted);
 
         kafkaProducer.Received(1).Produce(
-            Arg.Is("trades"),
+            Arg.Is<TopicPartition>(p => p.Topic == "trades"),
             Arg.Any<Message<long, TradeExecuted>>(),
             Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()
         );
@@ -98,11 +98,11 @@ public class GrpcOrderServiceTests
         var kafkaProducer = Substitute.For<IProducer<long, TradeExecuted>>();
         using var engineWorker = new EngineWorker(
             NullLogger<EngineWorker>.Instance, kafkaProducer, enableSnapshot: false);
-        var service = new GrpcOrderService(engineWorker, NullLogger<GrpcOrderService>.Instance);
+        var service = new GrpcOrderService(new InProcessOrderLog(engineWorker), NullLogger<GrpcOrderService>.Instance);
 
         kafkaProducer
             .When(p => p.Produce(
-                Arg.Any<string>(),
+                Arg.Any<TopicPartition>(),
                 Arg.Any<Message<long, TradeExecuted>>(),
                 Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
             .Do(call => call.Arg<Action<DeliveryReport<long, TradeExecuted>>>()
@@ -137,7 +137,7 @@ public class GrpcOrderServiceTests
             .WriteAsync(Arg.Any<OrderExecutionAck>(), Arg.Any<CancellationToken>())
             .Returns(call =>
             {
-                lock (acks) acks.Add(call.Arg<OrderExecutionAck>());
+                lock (acks) acks.Add(call.Arg<OrderExecutionAck>().Clone());
                 return Task.CompletedTask;
             });
 
@@ -157,14 +157,14 @@ public class GrpcOrderServiceTests
         var kafkaProducer = Substitute.For<IProducer<long, TradeExecuted>>();
         using var engineWorker = new EngineWorker(
             NullLogger<EngineWorker>.Instance, kafkaProducer, initialTradeId: 0, enableSnapshot: false);
-        var service = new GrpcOrderService(engineWorker, NullLogger<GrpcOrderService>.Instance);
+        var service = new GrpcOrderService(new InProcessOrderLog(engineWorker), NullLogger<GrpcOrderService>.Instance);
 
         // Capture the delivery callback instead of invoking it: it fires AFTER the client
         // disconnects, which is exactly when a prematurely disposed gate used to throw.
         var callbacks = new List<Action<DeliveryReport<long, TradeExecuted>>>();
         kafkaProducer
             .When(p => p.Produce(
-                Arg.Any<string>(),
+                Arg.Any<TopicPartition>(),
                 Arg.Any<Message<long, TradeExecuted>>(),
                 Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
             .Do(call =>
@@ -233,11 +233,11 @@ public class GrpcOrderServiceTests
         var producer = Substitute.For<IProducer<long, TradeExecuted>>();
         using var engineWorker = new EngineWorker(
             NullLogger<EngineWorker>.Instance, producer, initialTradeId: 0, enableSnapshot: false);
-        var service = new GrpcOrderService(engineWorker, NullLogger<GrpcOrderService>.Instance);
+        var service = new GrpcOrderService(new InProcessOrderLog(engineWorker), NullLogger<GrpcOrderService>.Instance);
 
         producer
             .When(p => p.Produce(
-                Arg.Any<string>(),
+                Arg.Any<TopicPartition>(),
                 Arg.Any<Message<long, TradeExecuted>>(),
                 Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
             .Do(call => call.Arg<Action<DeliveryReport<long, TradeExecuted>>>()

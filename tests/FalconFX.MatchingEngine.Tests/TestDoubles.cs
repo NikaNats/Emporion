@@ -1,5 +1,6 @@
 using Confluent.Kafka;
 using FalconFX.MatchingEngine.Models;
+using FalconFX.MatchingEngine.Services;
 using FalconFX.Protos;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -22,6 +23,9 @@ internal sealed class FakeTradeProducer : IProducer<long, TradeExecuted>
     public long ProducedCount => Interlocked.Read(ref _produced);
     public long LastMakerOrderId => Interlocked.Read(ref _lastMakerOrderId);
 
+    /// <summary>When set, a copy of every produced trade is added to it.</summary>
+    public System.Collections.Concurrent.ConcurrentQueue<TradeExecuted>? Trades { get; init; }
+
     public void ReleaseDeliveries()
     {
         lock (_held)
@@ -35,6 +39,7 @@ internal sealed class FakeTradeProducer : IProducer<long, TradeExecuted>
         Action<DeliveryReport<long, TradeExecuted>>? deliveryHandler = null)
     {
         Interlocked.Exchange(ref _lastMakerOrderId, message.Value.MakerOrderId);
+        Trades?.Enqueue(message.Value.Clone()); // the engine reuses the message
         Interlocked.Increment(ref _produced);
         if (deliveryHandler is null) return;
 
@@ -77,6 +82,16 @@ internal sealed class FakeTradeProducer : IProducer<long, TradeExecuted>
     public Handle Handle => throw new NotSupportedException();
     public string Name => "fake-trade-producer";
     public void Dispose() { }
+}
+
+/// <summary>Order log without a broker: orders go straight to the engine.</summary>
+internal sealed class InProcessOrderLog(EngineWorker engine) : IOrderLog
+{
+    public ValueTask AppendAsync(SubmitOrderRequest order, IOrderAckReceiver receiver, CancellationToken token)
+        => engine.EnqueueOrderAsync(new OrderEnvelope(
+            new Order(order.Id, (OrderSide)order.Side, order.Price, order.Quantity, order.AccountId, order.Symbol,
+                (OrderExecutionType)order.OrderType),
+            OnProcessed: ack => receiver.OnAck(in ack)), token);
 }
 
 internal sealed class TempDirectory : IDisposable

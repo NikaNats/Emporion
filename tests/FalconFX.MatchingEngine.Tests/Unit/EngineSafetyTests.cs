@@ -38,6 +38,22 @@ public class EngineSafetyTests
         await engine.StopAsync(CancellationToken.None);
     }
 
+    [Fact]
+    public async Task TinyFarAwayOrder_ShouldNotBlockOtherTraders()
+    {
+        using var engine = CreateEngine(new FakeTradeProducer());
+        await engine.StartAsync(CancellationToken.None);
+        Task<OrderAck> Submit(long id, OrderSide side, long price, long account)
+            => engine.SubmitAsync(new Order(id, side, price, 1, account, "USDJPY"));
+
+        await Submit(1, OrderSide.Sell, 12_000, account: 1);
+        await Submit(2, OrderSide.Buy, 12_000, account: 2); // the market is at 12,000
+        await Submit(3, OrderSide.Buy, 11_500, account: 3); // now the best bid
+
+        (await Submit(4, OrderSide.Buy, 12_400, account: 2)).Accepted.Should().BeTrue();
+        await engine.StopAsync(CancellationToken.None);
+    }
+
     [Theory]
     [InlineData(100 + (1L << 32))] // would truncate to a valid 32-bit level
     [InlineData(long.MaxValue)]
@@ -66,6 +82,9 @@ public class EngineSafetyTests
     [Theory]
     [InlineData("Engine:ShardCount", "many")]
     [InlineData("Engine:QueueCapacity", "-1")]
+    [InlineData("Engine:MissingSnapshot", "maybe")]
+    [InlineData("Engine:MissingSnapshot", "7")]
+    [InlineData("Engine:CompletedOrderWindow", "-1")]
     public void InvalidEngineSettings_ShouldFailAtStartup(string key, string value)
     {
         var configuration = new ConfigurationBuilder()

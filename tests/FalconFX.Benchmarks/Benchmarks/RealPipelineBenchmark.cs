@@ -9,7 +9,7 @@ namespace FalconFX.Benchmarks.Benchmarks;
 
 /// <summary>
 ///     In-memory async pipeline benchmark measuring end-to-end execution speed:
-///     Protobuf Deserialization -> System.Threading.Channels -> EngineWorker Async Thread -> Trade Serialization.
+///     Protobuf decoding -> order queue -> matching thread -> trade publication (counted, not sent).
 /// </summary>
 public class RealPipelineBenchmark
 {
@@ -36,28 +36,27 @@ public class RealPipelineBenchmark
         using var cts = new CancellationTokenSource();
         await engineWorker.StartAsync(cts.Token).ConfigureAwait(false);
 
-        // Prepare Protobuf payload bytes
-        var protoOrderBuy = new SubmitOrderRequest { Id = 1, Side = 1, Price = 100, Quantity = 10 };
-        var protoOrderSell = new SubmitOrderRequest { Id = 2, Side = 2, Price = 100, Quantity = 10 };
-
-        var buyBytes = protoOrderBuy.ToByteArray();
-        var sellBytes = protoOrderSell.ToByteArray();
+        // Prepare the payload bytes: every order needs its own ID, a repeated one is rejected
+        var payloads = new byte[totalOrders / 2 * 2][];
+        for (var i = 0; i < payloads.Length; i++)
+            payloads[i] = new SubmitOrderRequest
+            {
+                Id = i + 1, Side = i % 2 + 1, Price = 100, Quantity = 10, Symbol = "EURUSD"
+            }.ToByteArray();
+        var symbols = new SymbolCache("EURUSD");
 
         var sw = Stopwatch.StartNew();
 
-        // Act: Protobuf Parse -> System.Threading.Channels -> Async Engine Worker Loop
-        for (var i = 0; i < totalOrders / 2; i++)
+        // Act: Protobuf decode -> bounded queue -> matching thread
+        foreach (var payload in payloads)
         {
-            var buyReq = SubmitOrderRequest.Parser.ParseFrom(buyBytes);
-            // The async enqueue applies back-pressure when the bounded queue is full.
-            await engineWorker.EnqueueOrderAsync(
-                    new Order(buyReq.Id, (OrderSide)buyReq.Side, buyReq.Price, buyReq.Quantity))
-                .ConfigureAwait(false);
+            var message = OrderMessage.Decode(payload, symbols);
+            var envelope = new OrderEnvelope(new Order(
+                message.Id, (OrderSide)message.Side, message.Price, message.Quantity, symbol: message.Symbol));
 
-            var sellReq = SubmitOrderRequest.Parser.ParseFrom(sellBytes);
-            await engineWorker.EnqueueOrderAsync(
-                    new Order(sellReq.Id, (OrderSide)sellReq.Side, sellReq.Price, sellReq.Quantity))
-                .ConfigureAwait(false);
+            // The async enqueue applies back-pressure when the bounded queue is full.
+            if (!engineWorker.TryEnqueueOrder(in envelope))
+                await engineWorker.EnqueueOrderAsync(envelope).ConfigureAwait(false);
         }
 
         // The producer callback completes the benchmark: this measures real work only.
