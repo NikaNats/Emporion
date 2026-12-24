@@ -141,7 +141,9 @@ public class EngineRestartTests : IAsyncLifetime
         await using (var first = await RunningEngine.StartAsync(bootstrap, _snapshotDirectory))
         {
             var receiver = new AckReceiver();
-            await first.OrderLog.AppendAsync(Order(1, side: 2), receiver, TestContext.Current.CancellationToken);
+            using (var writer = first.OrderLog.CreateWriter(receiver))
+                await writer.AppendAsync(Order(1, side: 2), TestContext.Current.CancellationToken);
+
             var ack = await receiver.Ack.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             (ack.Accepted, ack.OrderId, ack.RestingQuantity).Should().Be((true, 1L, 10L));
         }
@@ -218,7 +220,7 @@ public class EngineRestartTests : IAsyncLifetime
     {
         private readonly KafkaTradePublisher _trades;
         private readonly IConsumer<Ignore, OrderMessage> _consumer;
-        private readonly IProducer<long, SubmitOrderRequest> _orders;
+        private readonly KafkaOrderProducer _orders;
         private readonly KafkaWorker _worker;
 
         private RunningEngine(string bootstrap, string snapshotDirectory, MissingSnapshotPolicy missingSnapshot)
@@ -234,11 +236,9 @@ public class EngineRestartTests : IAsyncLifetime
                 EnableAutoCommit = true,
                 EnableAutoOffsetStore = false
             }.ApplyHighThroughputFetch()).SetValueDeserializer(new OrderMessageDeserializer(new SymbolCache())).Build();
-            _orders = new ProducerBuilder<long, SubmitOrderRequest>(
-                    new ProducerConfig { BootstrapServers = bootstrap, LingerMs = 0 })
-                .SetKeySerializer(ReusingInt64Serializer.Instance)
-                .SetValueSerializer(ReusingProtobufSerializer<SubmitOrderRequest>.Instance)
-                .Build();
+            _orders = new KafkaOrderProducer(
+                new ProducerConfig { BootstrapServers = bootstrap, LingerMs = 0 },
+                NullLogger<KafkaOrderProducer>.Instance);
 
             Engine = new EngineWorker(NullLogger<EngineWorker>.Instance, _trades, options: new EngineOptions
             {

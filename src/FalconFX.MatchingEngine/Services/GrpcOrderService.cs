@@ -21,6 +21,11 @@ public sealed class GrpcOrderService(
     /// <summary>Everything one call shares between its reader, its writer and the matching thread.</summary>
     private sealed class OrderStream : IOrderAckReceiver, IDisposable
     {
+        /// <summary>Acks sent per release; releasing costs a lock, so it is not done for each of them.</summary>
+        private const int ReleaseBatch = 64;
+
+        private const int MaxAcksPerMessage = 256;
+
         private static readonly WriteOptions MoreFollows = new(WriteFlags.BufferHint);
         private static readonly WriteOptions FlushNow = new();
 
@@ -61,37 +66,81 @@ public sealed class GrpcOrderService(
             if (Interlocked.Decrement(ref _pending) == 0) _acks.Writer.TryComplete();
         }
 
+        private static void Fill(OrderExecutionAck message, in OrderAck ack)
+        {
+            message.OrderId = ack.OrderId;
+            message.Accepted = ack.Accepted;
+            message.RejectReason = ack.RejectReason;
+            message.Message = ack.Message;
+            message.FilledQuantity = ack.FilledQuantity;
+            message.RestingQuantity = ack.RestingQuantity;
+            message.SelfTradeCancelledOrderIds.Clear();
+            if (ack.SelfTradeCancelledOrderIds is { } cancelled)
+                message.SelfTradeCancelledOrderIds.AddRange(cancelled);
+        }
+
+        public async Task WriteAcksAsync(IServerStreamWriter<OrderExecutionAckBatch> response)
+        {
+            // Reuse is safe: gRPC serializes the message before WriteAsync completes.
+            var message = new OrderExecutionAckBatch();
+            var pool = new List<OrderExecutionAck>();
+            var reader = _acks.Reader;
+            try
+            {
+                while (await reader.WaitToReadAsync(Token).ConfigureAwait(false))
+                {
+                    message.Acks.Clear();
+                    while (message.Acks.Count < MaxAcksPerMessage && reader.TryRead(out var ack))
+                    {
+                        if (message.Acks.Count == pool.Count) pool.Add(new OrderExecutionAck());
+                        var item = pool[message.Acks.Count];
+                        Fill(item, in ack);
+                        message.Acks.Add(item);
+                    }
+
+                    await response.WriteAsync(message, Token).ConfigureAwait(false);
+                    _inFlight.Release(message.Acks.Count);
+                }
+            }
+            catch
+            {
+                await StopReadingAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        /// <summary>
+        ///     Acks can no longer be delivered: stop reading orders too, otherwise the reader would wait
+        ///     for a permit forever.
+        /// </summary>
+        private Task StopReadingAsync() => _cancellation.CancelAsync();
+
         public async Task WriteAcksAsync(IServerStreamWriter<OrderExecutionAck> response)
         {
             // Reuse is safe: gRPC serializes the message before WriteAsync completes.
             var message = new OrderExecutionAck();
             var reader = _acks.Reader;
+            var sent = 0;
             try
             {
                 while (await reader.WaitToReadAsync(Token).ConfigureAwait(false))
                 while (reader.TryRead(out var ack))
                 {
-                    message.OrderId = ack.OrderId;
-                    message.Accepted = ack.Accepted;
-                    message.RejectReason = ack.RejectReason;
-                    message.Message = ack.Message;
-                    message.FilledQuantity = ack.FilledQuantity;
-                    message.RestingQuantity = ack.RestingQuantity;
-                    message.SelfTradeCancelledOrderIds.Clear();
-                    if (ack.SelfTradeCancelledOrderIds is { } cancelled)
-                        message.SelfTradeCancelledOrderIds.AddRange(cancelled);
+                    Fill(message, in ack);
 
                     // One flush per burst instead of one per ack.
-                    response.WriteOptions = reader.TryPeek(out _) ? MoreFollows : FlushNow;
+                    var moreFollows = reader.TryPeek(out _);
+                    response.WriteOptions = moreFollows ? MoreFollows : FlushNow;
                     await response.WriteAsync(message, Token).ConfigureAwait(false);
-                    _inFlight.Release();
+
+                    if (++sent < ReleaseBatch && moreFollows) continue;
+                    _inFlight.Release(sent);
+                    sent = 0;
                 }
             }
             catch
             {
-                // Acks can no longer be delivered: stop reading orders too, otherwise the
-                // reader would wait for a permit forever.
-                await _cancellation.CancelAsync().ConfigureAwait(false);
+                await StopReadingAsync().ConfigureAwait(false);
                 throw;
             }
         }
@@ -103,9 +152,21 @@ public sealed class GrpcOrderService(
         }
     }
 
-    public override async Task StreamOrders(
+    public override Task StreamOrders(
         IAsyncStreamReader<SubmitOrderRequest> requestStream,
         IServerStreamWriter<OrderExecutionAck> responseStream,
+        ServerCallContext context)
+        => RunAsync(requestStream, stream => stream.WriteAcksAsync(responseStream), context);
+
+    public override Task StreamOrderBatches(
+        IAsyncStreamReader<SubmitOrderBatch> requestStream,
+        IServerStreamWriter<OrderExecutionAckBatch> responseStream,
+        ServerCallContext context)
+        => RunAsync(new OrderBatchReader(requestStream), stream => stream.WriteAcksAsync(responseStream), context);
+
+    private async Task RunAsync(
+        IAsyncStreamReader<SubmitOrderRequest> requestStream,
+        Func<OrderStream, Task> writeAcks,
         ServerCallContext context)
     {
         var httpContext = TryGetHttpContext(context);
@@ -115,12 +176,19 @@ public sealed class GrpcOrderService(
             : $"address:{httpContext?.Connection.RemoteIpAddress}";
 
         using var stream = new OrderStream(context.CancellationToken);
-        var writerTask = stream.WriteAcksAsync(responseStream);
+        using var orders = orderLog.CreateWriter(stream);
+        var writerTask = writeAcks(stream);
 
         try
         {
-            while (await requestStream.MoveNext(stream.Token).ConfigureAwait(false))
+            // Orders that already arrived are appended together. Before every wait they are flushed, so
+            // none is held back for others that may never come.
+            while (true)
             {
+                var next = requestStream.MoveNext(stream.Token);
+                if (!next.IsCompleted) orders.Flush();
+                if (!await next.ConfigureAwait(false)) break;
+
                 var request = requestStream.Current;
 
                 // Prevent IDOR / STP spoofing: the authenticated principal owns the AccountId.
@@ -134,12 +202,18 @@ public sealed class GrpcOrderService(
                     request.AccountId = authId;
                 }
 
-                if (rateLimiter is not null &&
-                    !await rateLimiter.AcquireAsync(clientKey, stream.Token).ConfigureAwait(false))
-                    throw new RpcException(new Status(
-                        StatusCode.ResourceExhausted, "Order rate limit exceeded."));
+                if (rateLimiter is not null)
+                {
+                    var permission = rateLimiter.AcquireAsync(clientKey, stream.Token);
+                    if (!permission.IsCompleted) orders.Flush();
+                    if (!await permission.ConfigureAwait(false))
+                        throw new RpcException(new Status(
+                            StatusCode.ResourceExhausted, "Order rate limit exceeded."));
+                }
 
-                await stream.ReserveAsync().ConfigureAwait(false);
+                var slot = stream.ReserveAsync();
+                if (!slot.IsCompleted) orders.Flush();
+                await slot.ConfigureAwait(false);
 
                 // Checked before the order is written, so garbage never reaches the log.
                 if (Validate(request) is { } error)
@@ -151,7 +225,7 @@ public sealed class GrpcOrderService(
                 stream.Expect();
                 try
                 {
-                    await orderLog.AppendAsync(request, stream, stream.Token).ConfigureAwait(false);
+                    await orders.AppendAsync(request, stream.Token).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -179,6 +253,7 @@ public sealed class GrpcOrderService(
         }
         finally
         {
+            orders.Flush();
             stream.Settle(); // input is closed; the writer ends after the last pending ack
 
             try

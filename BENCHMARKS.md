@@ -20,6 +20,8 @@ The [current results](#current-results-2026-12-24) come from a cloud container. 
 | Total GC pause | 83 ms (59–90) | 0 ms (0–6) |
 | CPU time / order | 4.75 µs | 2.13 µs |
 
+After the gRPC changes both versions were compared again with another data set (8,000,000 orders, every second one trades): 1,257,818 orders/s (1,221,676–1,388,049) before and 1,225,266 (1,196,272–1,249,320) after. The ranges overlap.
+
 With snapshots enabled, the new version reaches 1,126,215 orders/s (930,468–1,146,668, three runs) and allocates 7.7 bytes per order.
 
 What made the difference:
@@ -28,6 +30,28 @@ What made the difference:
 * Orders are taken from librdkafka in batches of up to 256.
 * Queue entries became smaller, and delivery confirmations are counted without locks.
 * Runtime-async is enabled for all projects. Its effect was not measured separately.
+
+### gRPC orders (`--grpc`)
+
+Orders go through the real MatchingEngine service over TLS: they are validated, rate limited, written to Kafka, read back, executed and only then acknowledged. A round trip therefore contains two passes through the broker. Four streams, at most 8,192 orders in flight each, every second order trades. The client runs on the same four vCPUs. **Before** is commit `2b4adf5`. Five runs per version, alternating, tracing off as for the 99% of streams that production does not sample.
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| One order per message, orders / sec | 117,886 (108,511–127,639) | 125,125 (112,496–135,243) |
+| 100 orders per message, orders / sec | not available | **770,350** (744,795–840,798) |
+| 10,000 orders/s, p50 | 1.57 ms (1.33–1.65) | 1.46 ms (1.22–1.56) |
+| 10,000 orders/s, p95 | 3.39 ms (2.98–3.69) | 2.64 ms (2.35–2.92) |
+| 10,000 orders/s, p99 | 4.88 ms (4.56–5.21) | 4.48 ms (3.78–4.66) |
+| One order in flight, p50 | 0.77 ms (0.69–0.81) | 0.74 ms (0.69–0.83) |
+| One order in flight, p99 | 1.08 ms (0.92–1.24) | 1.11 ms (0.94–1.42) |
+
+What changed, and what it brought:
+
+* **Orders are passed to librdkafka in batches** and encoded in place, like trades. This was the largest cost inside the service, but not for the whole stream: only the p95 improved clearly. The throughput ranges overlap.
+* **`StreamOrderBatches` accepts many orders per message.** This is where the large gain comes from. With one order per message, HTTP/2, TLS and gRPC do their work once per order, and no change behind them can avoid that.
+* **The table of orders that wait for an acknowledgement has eight locks instead of one.** In three runs each, batches went from 621,000 to 739,000 orders/s.
+
+The runs above use an engine and a broker that are already running (`--grpc https://localhost:17443`). Without an address the benchmark starts the whole system, including PostgreSQL, on the same four vCPUs. One such run reached 93,000 orders/s with single orders and 425,000 with batches.
 
 ### Kafka to PostgreSQL
 
@@ -59,7 +83,9 @@ What is left is mostly PostgreSQL maintaining four indexes and writing its log. 
 | Trade → DB p95 | 229 ms (174–307) | 256 ms (200–263) |
 | Trade → DB p99 | 235 ms (184–321) | 261 ms (207–271) |
 
-This round brought no gain here. The burst is only three batches of trades, the services have just started, and completion is checked every 200 ms, so the ranges overlap. In an earlier session on another container of the same type, commit `683c479` reached 52,992 orders/s (45,866–56,255).
+Measured again after the gRPC changes, which do not touch this path: 57,254 orders/s (49,870–68,547), 0.87 s, p50 204 ms, p95 260 ms, p99 263 ms (five runs, next to a second, idle broker).
+
+The PostgreSQL changes brought no gain here. The burst is only three batches of trades, the services have just started, and completion is checked every 200 ms, so the ranges overlap. In an earlier session on another container of the same type, commit `683c479` reached 52,992 orders/s (45,866–56,255).
 
 `InsertedAt` is now stamped while the rows are copied into the table instead of in a second statement after the copy, so the "after" latencies leave out slightly more of the time up to the commit.
 
@@ -401,6 +427,11 @@ dotnet run -c Release --project tests/FalconFX.Benchmarks -- --real
 # MatchingEngine disables on-disk snapshots so a stale snapshot cannot seek past the
 # fresh offsets of the next run.
 dotnet run -c Release --project tests/FalconFX.Benchmarks -- --e2e
+
+# Orders through gRPC, throughput and round trip (requires Docker). Add the address of a running
+# engine to measure that one instead of starting the whole system. Its rate limit must be off, as
+# with BENCHMARK_MODE=true.
+dotnet run -c Release --project tests/FalconFX.Benchmarks -- --grpc
 
 # Level 1: BenchmarkDotNet micro-benchmarks. Answer 4 at the menu.
 dotnet run -c Release --project tests/FalconFX.Benchmarks -- --filter '*'

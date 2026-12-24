@@ -16,7 +16,7 @@ Reading orders, matching them and writing the trades to Kafka allocates about 0.
 
 ## 🎯 Overview
 
-FalconFX simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the engine reads orders from Kafka, matches them and writes the trades back at **~1.0 million orders per second**; the order book takes **~35 ns per order** in a mixed-price BenchmarkDotNet run; TradeProcessor stores **~200,000 trades per second** in PostgreSQL; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~0.78 s (~64,000 orders per second)**. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
+FalconFX simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the engine reads orders from Kafka, matches them and writes the trades back at **~1.0 million orders per second**; the order book takes **~35 ns per order** in a mixed-price BenchmarkDotNet run; gRPC clients that send orders in batches get **~770,000 orders per second** executed and acknowledged; TradeProcessor stores **~200,000 trades per second** in PostgreSQL; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~0.87 s (~57,000 orders per second)**. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
 
 The system employs zero-allocation matching algorithms, lock-free data structures, and event-driven architecture to maintain performance, durability, and observability.
 
@@ -173,12 +173,12 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 - **Atomic OrderBook Snapshots**: Every 100,000 orders or 5 seconds the matching thread copies book state and watermark offsets into a buffer; a pool thread waits up to 10 s for the covered trades to be delivery-confirmed, then writes, fsyncs and atomically renames the file. Kafka seeks to `snapshotOffset + 1` on replay.
 - **Explicit Partition Assignment**: The engine reads every partition itself instead of joining a consumer group, so no partition can move to an instance with empty books, and a restart after a crash does not wait for the old session to expire. A lock file refuses a second engine on the same snapshot directory. It does not stop a second engine that uses another directory.
 - **Snapshot Source Verification**: Before matching starts, the snapshot is checked against the `orders` topic ID and watermarks. A snapshot of a recreated topic is moved to `*.stale`. If orders are missing, or the snapshot itself is, the service stops so an operator can decide (see [Recovery](#recovery)).
-- **Durable gRPC Orders**: gRPC orders are written to the `orders` topic and acknowledged only after the engine has read them back and executed them.
+- **Durable gRPC Orders**: gRPC orders are written to the `orders` topic and acknowledged only after the engine has read them back and executed them. `StreamOrders` carries one order per message; `StreamOrderBatches` carries hundreds and is about six times as fast. Both acknowledge every order.
 - **Coordinated Shutdown**: KafkaWorker (registered last) stops first, completes the order channel, and waits for the matching core to drain before committing and closing. TradeProcessor grants a 10-second flush grace period before committing offsets.
 - **Transient-Only Retries**: PostgreSQL retries only socket/transient `NpgsqlException`; permanent SQL errors fail fast.
 - **Real Health Probes**: `/health` and `/alive` are mapped in all environments; readiness checks verify Kafka metadata, PostgreSQL `SELECT 1` and Redis PING.
 - **Shared Kafka Security**: SASL/SCRAM and TLS settings come from `Kafka:*` configuration and are applied to every producer, consumer and admin client. Incomplete or unknown settings stop the service instead of falling back to plaintext.
-- **Stream DoS Protection**: Each gRPC stream permits at most 16,384 in-flight orders, so a client that stops reading throttles only itself. Messages are limited to 4 KB, order shape is validated, and each client is throttled to `Engine:MaxOrdersPerSecondPerClient`.
+- **Stream DoS Protection**: Each gRPC stream permits at most 16,384 in-flight orders, so a client that stops reading throttles only itself. Messages are limited to 32 KB, order shape is validated, and each client is throttled to `Engine:MaxOrdersPerSecondPerClient`.
 - **IDOR Protection**: When JWT auth is enabled, `AccountId` is bound to the authenticated `account_id` claim; a mismatched client-supplied account is rejected with `PermissionDenied`. A cancel only succeeds for the account that placed the order.
 - **Edge Rate Limiting**: The gRPC endpoint and SignalR hub use a per-IP token bucket (200/s), and requests share a per-IP concurrency cap (64 for the engine, 1,000 for the Gateway because every open page holds one) that health probes skip. Change them with `RateLimiting:RequestsPerSecondPerIp` and `RateLimiting:MaxConcurrentPerIp`. Behind a reverse proxy, list its addresses in `ForwardedHeaders:KnownProxies` so limits apply to real client IPs.
 - **Browser Headers**: The Gateway sends `nosniff`, `Referrer-Policy: no-referrer` and a CSP restricting framing, `<base>` and plugins. It does not restrict scripts, because `index.html` uses inline script and style.
@@ -201,10 +201,13 @@ Medians of repeated runs, with the range in brackets. Measured 2026-12-24 on .NE
 | Metric | Value | Notes |
 |--------|-------|-------|
 | **Kafka to Kafka** | ~1,023,000 orders/sec (914,000–1,068,000) | 2,000,000 orders read, matched, 888,389 trades written |
+| **gRPC, batches of 100** (`StreamOrderBatches`) | ~770,000 orders/sec (745,000–841,000) | 4,000,000 orders over 4 streams, each written to Kafka, executed and acknowledged; TLS, client on the same machine |
+| **gRPC, one order per message** (`StreamOrders`) | ~125,000 orders/sec (112,000–135,000) | The same with 1,000,000 orders |
+| **gRPC Round Trip (p50/p95/p99)** | 1.46 / 2.64 / 4.48 ms | At 10,000 orders/sec, until the acknowledgement; 0.74 / 0.93 / 1.11 ms with a single order in flight |
 | **Kafka to PostgreSQL** | ~201,000 trades/sec (198,000–215,000) | 2,000,000 trades stored by TradeProcessor; this limits the whole system under sustained load |
-| **System E2E Throughput (L3)** | ~64,000 orders/sec (54,600–68,200) | 50,000-order burst through Kafka and PostgreSQL |
-| **E2E Elapsed Time / Order** | ~16 μs | Inverse throughput, **not** per-order latency |
-| **Trade → DB Latency (p50/p95/p99)** | 187 / 256 / 261 ms | Under the burst, so mostly queueing; excludes the commit |
+| **System E2E Throughput (L3)** | ~57,000 orders/sec (49,900–68,500) | 50,000-order burst through Kafka and PostgreSQL |
+| **E2E Elapsed Time / Order** | ~17 μs | Inverse throughput, **not** per-order latency |
+| **Trade → DB Latency (p50/p95/p99)** | 204 / 260 / 263 ms | Under the burst, so mostly queueing; excludes the commit |
 | **Order Book (L1)** | ~35 ns/order, 0 B | BenchmarkDotNet, 1,000 mixed-price orders |
 | **Tick-to-Trade (L0)** | ~3.5 M orders/sec, p50 252 ns | Risk check + match in a book of 1,000,000 orders; percentiles of 1,000-order batch averages |
 | **Matching Engine Thread** | ~1.7–1.8 M orders/sec, 0 B | Fed from memory; excludes Kafka and protobuf |
@@ -214,7 +217,7 @@ Earlier versions of this table came from a laptop with an Intel Core i7-12700H, 
 
 ### Kafka to Kafka, before and after
 
-Same machine and data, five runs per version, alternating. **Before** is commit `8101048`, **after** is `683c479`; the engine has not changed since:
+Same machine and data, five runs per version, alternating. **Before** is commit `8101048`, **after** is `683c479`. A repeated comparison showed no measurable change since:
 
 | | Before | After |
 |---|---:|---:|
@@ -222,6 +225,18 @@ Same machine and data, five runs per version, alternating. **Before** is commit 
 | Allocated per order | 178 B | 0.3 B |
 | Total GC pause | 83 ms | 0 ms (0–6) |
 | CPU time per order | 4.75 µs | 2.13 µs |
+
+### gRPC orders, before and after
+
+Same machine, five runs per version, alternating. **Before** is commit `2b4adf5`:
+
+| | Before | After |
+|---|---:|---:|
+| `StreamOrders`, orders per second | 117,900 (108,500–127,600) | 125,100 (112,500–135,200) |
+| `StreamOrderBatches`, orders per second | not available | 770,400 (744,800–840,800) |
+| Round trip p95 at 10,000 orders/s | 3.39 ms (2.98–3.69) | 2.64 ms (2.35–2.92) |
+
+A stream with one order per message is limited by HTTP/2, TLS and gRPC, which handle every message on its own. Faster order handling behind it changes little, so clients that send many orders should use batches. `Engine:MaxOrdersPerSecondPerClient` (100,000 by default) applies to both; raise it for such clients.
 
 ### Kafka to PostgreSQL, before and after
 
@@ -293,7 +308,7 @@ FalconFX/
 - Load is set by `MarketMaker:BatchSize` (100) and `MarketMaker:BatchIntervalMs` (10; 0 removes the throttle).
 
 #### 2. **MatchingEngine** (Core Logic)
-- Consumes orders from Kafka (`orders`) and accepts bidirectional gRPC streams with per-order acknowledgements (including O(1) cancels and Market/IOC execution types).
+- Consumes orders from Kafka (`orders`) and accepts bidirectional gRPC streams, order by order or in batches, with per-order acknowledgements (including O(1) cancels and Market/IOC execution types).
 - Implements price-time priority with O(1) BBO, self-trade prevention and per-instrument risk limits.
 - Publishes trades to `trades`, keyed by symbol, with sampled trace headers.
 - Maintains atomic snapshots, delivery-confirmed offset watermarks and coordinated shutdown.
@@ -442,7 +457,7 @@ Rules the design depends on:
 | `Engine:SnapshotDirectory` (`FALCONFX_SNAPSHOT_DIR`) | binary directory | Where snapshots are kept |
 | `Engine:QueueCapacity` | 65,536 | Inbound orders per shard before back-pressure |
 | `Engine:OrderPoolSize` | 500,000 per instrument | Maximum resting orders per instrument |
-| `Engine:MaxOrdersPerSecondPerClient` | 100,000 (0 in benchmark mode) | gRPC throttle; 0 disables |
+| `Engine:MaxOrdersPerSecondPerClient` | 100,000 (0 in benchmark mode) | gRPC throttle, counts orders and not messages; 0 disables |
 
 Environment variables use `__` for `:` (for example `Engine__QueueCapacity`). Unparsable values stop the service. A larger queue absorbs bigger bursts at the cost of memory. HTTP edge limits default to 200 tokens/s and 64 concurrent requests per client IP.
 
@@ -513,6 +528,7 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ Snapshot restore, quarantine and delivery waiting; engine restart against a real broker
 - ✅ Cancel ownership, order validation, gRPC back-pressure and rate limiting, fail-closed Kafka security
 - ✅ No per-order allocation on the matching thread (stub producer)
+- ✅ Batched gRPC orders: one acknowledgement each and in order, none held back while a client is quiet
 - ✅ Native batch publishing against a real broker: order, delivery reports, full send queue, trace headers
 - ✅ Trace headers do not accumulate in reused messages
 - ✅ Full-pipeline E2E and pause/resume chaos tests (Docker required)

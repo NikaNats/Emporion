@@ -14,17 +14,20 @@ public class GrpcOrderStreamTests
     /// <summary>Mirrors the service's per-stream in-flight limit.</summary>
     private const int MaxInFlight = 16_384;
 
-    private sealed class RequestStream(IReadOnlyList<SubmitOrderRequest> requests)
-        : IAsyncStreamReader<SubmitOrderRequest>
+    private sealed class RequestStream(IReadOnlyList<SubmitOrderRequest> requests, Task<bool>? end = null)
+        : RequestStream<SubmitOrderRequest>(requests, end);
+
+    private class RequestStream<T>(IReadOnlyList<T> requests, Task<bool>? end = null)
+        : IAsyncStreamReader<T> where T : new()
     {
         private int _read;
 
         public int Read => Volatile.Read(ref _read);
-        public SubmitOrderRequest Current { get; private set; } = new();
+        public T Current { get; private set; } = new();
 
         public Task<bool> MoveNext(CancellationToken cancellationToken)
         {
-            if (_read == requests.Count) return Task.FromResult(false);
+            if (_read == requests.Count) return end ?? Task.FromResult(false);
 
             Current = requests[_read];
             Volatile.Write(ref _read, _read + 1);
@@ -74,6 +77,63 @@ public class GrpcOrderStreamTests
         await engine.StopAsync(CancellationToken.None);
 
         responses.Acks.Select(a => a.OrderId).Should().OnlyHaveUniqueItems().And.HaveCount(count);
+    }
+
+    [Fact]
+    public async Task QuietClient_ShouldGetItsAcksWithoutSendingMore()
+    {
+        using var engine = CreateEngine(new FakeTradeProducer());
+        await engine.StartAsync(CancellationToken.None);
+        var service = new GrpcOrderService(new InProcessOrderLog(engine), NullLogger<GrpcOrderService>.Instance);
+        var end = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var responses = new ResponseStream(Task.CompletedTask);
+
+        var call = service.StreamOrders(
+            new RequestStream([Sell(1), Sell(2)], end.Task), responses, Substitute.For<ServerCallContext>());
+
+        await WaitUntilAsync(() => responses.Acks.Count == 2, "acks while the stream is still open");
+        end.SetResult(false);
+        await call.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
+        await engine.StopAsync(CancellationToken.None);
+    }
+
+    private sealed class BatchResponseStream : IServerStreamWriter<OrderExecutionAckBatch>
+    {
+        public List<OrderExecutionAck> Acks { get; } = [];
+        public WriteOptions? WriteOptions { get; set; }
+
+        public async Task WriteAsync(OrderExecutionAckBatch message)
+        {
+            await Task.Yield(); // the service must not touch the message before this completes
+            Acks.AddRange(message.Clone().Acks);
+        }
+
+        public Task WriteAsync(OrderExecutionAckBatch message, CancellationToken cancellationToken)
+            => WriteAsync(message);
+    }
+
+    [Fact]
+    public async Task BatchedOrders_ShouldEachGetTheirOwnAckInOrder()
+    {
+        const int batches = 400, batchSize = 100;
+        using var engine = CreateEngine(new FakeTradeProducer());
+        await engine.StartAsync(CancellationToken.None);
+        var service = new GrpcOrderService(new InProcessOrderLog(engine), NullLogger<GrpcOrderService>.Instance);
+        List<SubmitOrderBatch> requests = [new()]; // an empty batch is allowed
+        for (var i = 0; i < batches; i++)
+            requests.Add(new SubmitOrderBatch
+            {
+                Orders = { Enumerable.Range(1 + i * batchSize, batchSize).Select(id => Sell(id)) }
+            });
+        var responses = new BatchResponseStream();
+
+        await service.StreamOrderBatches(
+                new RequestStream<SubmitOrderBatch>(requests), responses, Substitute.For<ServerCallContext>())
+            .WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
+        await engine.StopAsync(CancellationToken.None);
+
+        responses.Acks.Select(a => a.OrderId).Should().Equal(Enumerable.Range(1, batches * batchSize).Select(i => (long)i));
+        responses.Acks.Should().OnlyContain(a => a.Accepted && a.RestingQuantity == 1);
     }
 
     [Fact]

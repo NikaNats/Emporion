@@ -16,6 +16,36 @@ public struct OrderMessage
     /// <summary>The bytes are not a valid message; every other field is meaningless.</summary>
     public bool IsMalformed;
 
+    /// <summary>Upper bound of <see cref="Encode" />'s output for a symbol of this many UTF-8 bytes.</summary>
+    public static int MaxEncodedSize(int symbolLength) => 7 * (1 + 10) + (1 + 5 + symbolLength) + (1 + sizeof(long));
+
+    /// <summary>
+    ///     Writes the same bytes as the generated <see cref="SubmitOrderRequest" /> without its size
+    ///     calculation and text encoding.
+    /// </summary>
+    /// <param name="order">Its symbol and correlation ID are not read.</param>
+    /// <param name="correlationId">Correlation ID to send.</param>
+    /// <param name="symbolUtf8">Symbol to send.</param>
+    /// <param name="target">At least <see cref="MaxEncodedSize" /> bytes.</param>
+    /// <returns>Number of bytes written.</returns>
+    public static int Encode(
+        SubmitOrderRequest order, long correlationId, ReadOnlySpan<byte> symbolUtf8, Span<byte> target)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+
+        var writer = new WireWriter(target);
+        writer.WriteInt64(1, order.Id);
+        writer.WriteInt64(2, order.Side);
+        writer.WriteInt64(3, order.Price);
+        writer.WriteInt64(4, order.Quantity);
+        writer.WriteBytes(5, symbolUtf8);
+        writer.WriteInt64(6, order.AccountId);
+        writer.WriteInt64(7, (int)order.Action);
+        writer.WriteInt64(8, (int)order.OrderType);
+        writer.WriteFixed64(9, correlationId);
+        return writer.Length;
+    }
+
     public static OrderMessage Decode(ReadOnlySpan<byte> data, SymbolCache symbols)
     {
         ArgumentNullException.ThrowIfNull(symbols);

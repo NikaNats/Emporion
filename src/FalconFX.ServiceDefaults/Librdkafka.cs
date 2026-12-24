@@ -97,6 +97,11 @@ internal static unsafe partial class Librdkafka
 
     // Producer
 
+    public const int MessageNotPersisted = 0; // RD_KAFKA_MSG_STATUS_NOT_PERSISTED
+
+    [LibraryImport(Library, EntryPoint = "rd_kafka_message_status")]
+    public static partial int GetStatus(Message* message);
+
     [LibraryImport(Library, EntryPoint = "rd_kafka_conf_new")]
     public static partial nint NewConfig();
 
