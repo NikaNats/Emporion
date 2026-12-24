@@ -313,6 +313,37 @@ public class InfrastructureChaosTests : IAsyncLifetime
         (await CountTradesAsync(services, cancellationToken)).Should().Be((trades, trades));
     }
 
+    [Fact]
+    public async Task StoredTrades_ShouldHaveEveryValueInItsColumn()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        string[] symbols = ["EURUSD", "", "ლარი", new string('x', 5_000), "BTCUSD"];
+        var trades = Enumerable.Range(0, 2_000).Select(i => new TradeBatchRow(
+            TradeId: i, MakerOrderId: -i, TakerOrderId: long.MaxValue - i, Price: long.MinValue + i, Quantity: 10 + i,
+            Symbol: symbols[i % symbols.Length], Timestamp: 1_000_000 + i, LogId: 3, MakerAccountId: 20_000 + i,
+            TakerAccountId: 40_000 + i)).ToList();
+
+        await using var services = CreateStorageServices();
+        var (worker, storedOffsets, subscribed) = CreateWorker(services);
+        await worker.StartAsync(cancellationToken);
+        await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+        for (var i = 0; i < trades.Count; i++)
+            await worker.EnqueueWorkItemForTest(new TradeWorkItem(trades[i], 0, i));
+        await WaitUntilAsync(
+            () => Task.FromResult(storedOffsets.LastOrDefault() == trades.Count),
+            TimeSpan.FromSeconds(60), cancellationToken);
+        await worker.StopAsync(cancellationToken);
+
+        using var scope = services.CreateScope();
+        var stored = await scope.ServiceProvider.GetRequiredService<TradeDbContext>().Trades
+            .OrderBy(t => t.TradeId)
+            .Select(t => new TradeBatchRow(
+                t.TradeId, t.MakerOrderId, t.TakerOrderId, t.Price, t.Quantity, t.Symbol, t.Timestamp, t.LogId,
+                t.MakerAccountId, t.TakerAccountId))
+            .ToListAsync(cancellationToken);
+        Assert.Equal(trades, stored);
+    }
+
     private static TradeBatchRow Trade(long id) =>
         new(id, id * 2, id * 2 + 1, 10050, 10, "EURUSD", DateTime.UtcNow.Ticks, LogId: 9);
 

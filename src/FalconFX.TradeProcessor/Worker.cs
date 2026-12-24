@@ -11,7 +11,6 @@ using FalconFX.ServiceDefaults;
 using FalconFX.TradeProcessor.Data;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
-using NpgsqlTypes;
 using StackExchange.Redis;
 
 namespace FalconFX.TradeProcessor;
@@ -31,11 +30,13 @@ internal sealed class TradeBatch(int capacity)
     public List<TradeWorkItem> Items { get; } = [with(capacity)];
     public Dictionary<int, long> Offsets { get; } = [];
     public bool HasRecords { get; set; }
+    public TradeCopyBuffer CopyData { get; } = new(capacity);
 
     public void Clear()
     {
         Items.Clear();
         Offsets.Clear();
+        CopyData.Clear();
         HasRecords = false;
     }
 }
@@ -44,19 +45,13 @@ public sealed class Worker : BackgroundService
 {
     private const int BatchSize = 10_000;
 
-    /// <summary>Measured: three store about 16% more trades per second than one, a fourth adds nothing.</summary>
-    private const int MaxBatchesInFlight = 3;
+    /// <summary>Measured: four store more trades per second than three, a fifth adds nothing.</summary>
+    private const int MaxBatchesInFlight = 4;
 
     /// <summary>Enough to fill the next batches; the Kafka client buffers far more on its own.</summary>
     private const int QueueCapacity = 4 * BatchSize;
 
     private const string Topic = "trades";
-
-    /// <summary>In the order in which <see cref="WriteRow" /> writes them.</summary>
-    private const string TradeColumns =
-        """
-        "LogId", "TradeId", "MakerOrderId", "TakerOrderId", "MakerAccountId", "TakerAccountId", "Price", "Quantity", "Symbol", "Timestamp"
-        """;
 
     private const int OffsetDrainIntervalMessages = 1_000;
 
@@ -231,6 +226,19 @@ public sealed class Worker : BackgroundService
                                                  ) THEN
                                                      UPDATE "Trades" SET "TradeId" = "Id" WHERE "TradeId" IS NULL;
                                                      ALTER TABLE "Trades" ALTER COLUMN "TradeId" SET NOT NULL;
+                                                 END IF;
+
+                                                 -- Each connection takes IDs in blocks. Otherwise parallel
+                                                 -- batches wait for each other at the sequence, once per row.
+                                                 -- This leaves gaps, so IDs only identify rows.
+                                                 IF EXISTS (
+                                                     SELECT 1 FROM information_schema.columns
+                                                     WHERE table_schema = current_schema()
+                                                       AND table_name = 'Trades'
+                                                       AND column_name = 'Id'
+                                                       AND is_identity = 'YES'
+                                                 ) THEN
+                                                     ALTER TABLE "Trades" ALTER COLUMN "Id" SET CACHE 1000;
                                                  END IF;
                                              END $upgrade$;
 
@@ -448,6 +456,7 @@ public sealed class Worker : BackgroundService
             static state => ((CancellationTokenSource)state!).CancelAfter(TimeSpan.FromSeconds(10)),
             flushCts);
 
+        Encode(batch);
         return await PersistBatchWithRetryAsync(dataSource, batch, flushCts.Token).ConfigureAwait(false);
     }
 
@@ -549,13 +558,8 @@ public sealed class Worker : BackgroundService
         try
         {
             // InsertedAt comes from the column default, clock_timestamp() on the database server.
-            await using var writer = await conn.BeginBinaryImportAsync($"""
-                                                                        COPY "Trades" ({TradeColumns})
-                                                                        FROM STDIN (FORMAT BINARY)
-                                                                        """, ct).ConfigureAwait(false);
-            var count = WriteRows(writer, batch);
-            await writer.CompleteAsync(ct).ConfigureAwait(false);
-            return count;
+            await CopyAsync(conn, "Trades", batch.CopyData, ct).ConfigureAwait(false);
+            return batch.CopyData.Rows;
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation)
         {
@@ -572,26 +576,18 @@ public sealed class Worker : BackgroundService
 
         await using (var createTemp = new NpgsqlCommand($"""
                                                          CREATE TEMP TABLE "_TradesStaging" ON COMMIT DROP AS
-                                                         SELECT {TradeColumns} FROM "Trades" WITH NO DATA;
+                                                         SELECT {TradeCopyBuffer.Columns} FROM "Trades" WITH NO DATA;
                                                          """, conn, tx))
         {
             await createTemp.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        int recordCount;
-        await using (var writer = await conn.BeginBinaryImportAsync($"""
-                                                                     COPY "_TradesStaging" ({TradeColumns})
-                                                                     FROM STDIN (FORMAT BINARY)
-                                                                     """, ct).ConfigureAwait(false))
-        {
-            recordCount = WriteRows(writer, batch);
-            await writer.CompleteAsync(ct).ConfigureAwait(false);
-        }
+        await CopyAsync(conn, "_TradesStaging", batch.CopyData, ct).ConfigureAwait(false);
 
         int insertedCount;
         await using (var mergeCmd = new NpgsqlCommand($"""
-                                                       INSERT INTO "Trades" ({TradeColumns})
-                                                       SELECT {TradeColumns} FROM "_TradesStaging"
+                                                       INSERT INTO "Trades" ({TradeCopyBuffer.Columns})
+                                                       SELECT {TradeCopyBuffer.Columns} FROM "_TradesStaging"
                                                        ON CONFLICT ("LogId", "TradeId") DO NOTHING;
                                                        """, conn, tx))
         {
@@ -599,7 +595,26 @@ public sealed class Worker : BackgroundService
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
-        return (recordCount, insertedCount);
+        return (batch.CopyData.Rows, insertedCount);
+    }
+
+    private static async Task CopyAsync(
+        NpgsqlConnection conn, string table, TradeCopyBuffer rows, CancellationToken ct)
+    {
+        await using var stream = await conn.BeginRawBinaryCopyAsync($"""
+                                                                     COPY "{table}" ({TradeCopyBuffer.Columns})
+                                                                     FROM STDIN (FORMAT BINARY)
+                                                                     """, ct).ConfigureAwait(false);
+        try
+        {
+            await stream.WriteAsync(rows.Complete(), ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Disposing the stream ends the import successfully, which would store part of the batch.
+            await stream.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw;
+        }
     }
 
     // The loops over a batch are kept out of the async methods above on purpose. When a loop inside
@@ -622,38 +637,15 @@ public sealed class Worker : BackgroundService
         return links;
     }
 
-    /// <summary>Copies the trades of a batch to the import and returns how many there were.</summary>
-    private static int WriteRows(NpgsqlBinaryImporter writer, TradeBatch batch)
+    private static void Encode(TradeBatch batch)
     {
+        batch.CopyData.Clear();
+
         // A poison-pill marker has no record. It is part of the batch so that its offset is
         // released together with the records before it.
-        var recordCount = 0;
         foreach (ref readonly var item in CollectionsMarshal.AsSpan(batch.Items))
             if (item.Record is { } record)
-            {
-                WriteRow(writer, in record);
-                recordCount++;
-            }
-
-        return recordCount;
-    }
-
-    // Synchronous writes target Npgsql's internal binary buffer; only the final flush is
-    // async. This removes ~80k state machines per batch.
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void WriteRow(NpgsqlBinaryImporter writer, in TradeBatchRow row)
-    {
-        writer.StartRow();
-        writer.Write(row.LogId, NpgsqlDbType.Bigint);
-        writer.Write(row.TradeId, NpgsqlDbType.Bigint);
-        writer.Write(row.MakerOrderId, NpgsqlDbType.Bigint);
-        writer.Write(row.TakerOrderId, NpgsqlDbType.Bigint);
-        writer.Write(row.MakerAccountId, NpgsqlDbType.Bigint);
-        writer.Write(row.TakerAccountId, NpgsqlDbType.Bigint);
-        writer.Write(row.Price, NpgsqlDbType.Bigint);
-        writer.Write(row.Quantity, NpgsqlDbType.Bigint);
-        writer.Write(row.Symbol, NpgsqlDbType.Text);
-        writer.Write(row.Timestamp, NpgsqlDbType.Bigint);
+                batch.CopyData.Add(in record);
     }
 
     private static void CollectLatestPrices(List<TradeWorkItem> batch, Dictionary<string, long> latestPrices)

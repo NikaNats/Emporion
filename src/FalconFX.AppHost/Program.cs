@@ -27,7 +27,11 @@ public class AppHostProgram
 
         // 2. Postgres + PgAdmin. Benchmarks must run against an ephemeral database so
         //    TRUNCATE can never touch developer data; development keeps a durable volume.
-        var postgres = builder.AddPostgres("postgres");
+        //    The defaults suit a very small server: with them, parallel batches of trades wait for
+        //    log buffers, and frequent checkpoints make PostgreSQL log whole pages. None of these
+        //    settings weakens durability, but recovery after a crash can take longer.
+        var postgres = builder.AddPostgres("postgres")
+            .WithArgs("-c", "shared_buffers=512MB", "-c", "wal_buffers=64MB", "-c", "max_wal_size=4GB");
         if (!benchmarkMode)
             postgres = postgres.WithDataVolume();
         postgres = postgres.WithPgAdmin();
