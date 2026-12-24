@@ -116,6 +116,28 @@ public class KafkaOrderLogTests
     }
 
     [Fact]
+    public async Task TraceHeaders_ShouldNotAccumulateInTheReusedMessage()
+    {
+        using var engine = CreateEngine(new FakeTradeProducer());
+        using var log = new KafkaOrderLog(engine, _producer, NullLogger<KafkaOrderLog>.Instance);
+        List<int> headersPerOrder = [];
+
+        // The tracing producer of Aspire writes to the message it is given.
+        _producer.When(p => p.Produce(Arg.Any<TopicPartition>(), Arg.Any<Message<long, SubmitOrderRequest>>(),
+                Arg.Any<Action<DeliveryReport<long, SubmitOrderRequest>>>()))
+            .Do(call =>
+            {
+                var headers = call.Arg<Message<long, SubmitOrderRequest>>().Headers;
+                headers.Add("traceparent", [1]);
+                headersPerOrder.Add(headers.Count);
+            });
+
+        for (var id = 1; id <= 3; id++) await log.AppendAsync(Order(id), _receiver, CancellationToken.None);
+
+        headersPerOrder.Should().Equal(1, 1, 1);
+    }
+
+    [Fact]
     public void PendingAcks_ShouldNotConfuseReusedSlots()
     {
         var pending = new PendingAcks();

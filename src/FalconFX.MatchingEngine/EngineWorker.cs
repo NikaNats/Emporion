@@ -18,14 +18,9 @@ namespace FalconFX.MatchingEngine;
 /// </summary>
 public sealed class EngineWorker : BackgroundService
 {
-    private static readonly TopicPartition TradesPartition = new("trades", Partition.Any);
-
-    /// <summary>Shared and never modified; the client would otherwise allocate one per message.</summary>
-    private static readonly Headers NoHeaders = new();
-
     private const int SnapshotIntervalOrders = 100_000;
 
-    /// <summary>While busy, the snapshot clock is only read once per this many envelopes.</summary>
+    /// <summary>While busy, the snapshot clock is only read once per this many orders.</summary>
     private const int SnapshotClockCheckMask = 255;
 
     private static readonly TimeSpan SnapshotDeliveryTimeout = TimeSpan.FromSeconds(10);
@@ -33,7 +28,7 @@ public sealed class EngineWorker : BackgroundService
     private readonly record struct InstrumentConfig(
         OrderBook Book,
         PreTradeRiskChecker RiskChecker,
-        long PartitionKey);
+        TradeRoute Route);
 
     /// <summary>All state a matching thread owns. Nothing here is shared with another shard.</summary>
     private sealed class MatchingShard
@@ -42,6 +37,7 @@ public sealed class EngineWorker : BackgroundService
         {
             Index = index;
             Queue = new OrderQueue(queueCapacity);
+            Trades = engine._tradePublisher.CreateWriter();
 
             // Created once per shard: a lambda at the call site would allocate for every order.
             OnTrade = trade => engine.PublishTrade(this, in trade);
@@ -54,9 +50,8 @@ public sealed class EngineWorker : BackgroundService
 
         public readonly int Index;
         public readonly OrderQueue Queue;
-        public readonly Dictionary<string, InstrumentConfig> Instruments = new(StringComparer.Ordinal);
-        public readonly TradeExecuted ReusableTradeProto = new();
-        public readonly Message<long, TradeExecuted> ReusableTradeMessage = new();
+        public readonly Dictionary<string, InstrumentConfig> Instruments = [with(StringComparer.Ordinal)];
+        public readonly ITradeWriter Trades;
         public readonly TaskCompletionSource Completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly Stopwatch SnapshotClock = Stopwatch.StartNew();
@@ -65,8 +60,8 @@ public sealed class EngineWorker : BackgroundService
 
         // Context of the order currently being matched, read by OnTrade.
         public Activity? CurrentActivity;
-        public string CurrentSymbol = "";
-        public long CurrentPartitionKey;
+        public string? CurrentSymbol;
+        public InstrumentConfig CurrentInstrument;
         public DeliveryWatermarkTracker.OrderAckTicket CurrentTicket;
         public int CurrentFills;
         public long CurrentFilledQuantity;
@@ -85,9 +80,8 @@ public sealed class EngineWorker : BackgroundService
     private readonly EngineOptions _options;
     private readonly bool _enableSnapshot;
     private readonly ILogger<EngineWorker> _logger;
-    private readonly IProducer<long, TradeExecuted> _tradeProducer;
+    private readonly ITradePublisher _tradePublisher;
     private readonly DeliveryWatermarkTracker _watermarkTracker = new();
-    private readonly DeliveryCallbackPool _callbackPool;
     private readonly int _shardCount;
 
     private readonly TaskCompletionSource _matchingCompletion =
@@ -120,9 +114,23 @@ public sealed class EngineWorker : BackgroundService
         bool enableSnapshot = true,
         int? shardCount = null,
         EngineOptions? options = null)
+        : this(
+            logger,
+            new ClientTradePublisher(tradeProducer ?? throw new ArgumentNullException(nameof(tradeProducer)), logger),
+            initialTradeId, enableSnapshot, shardCount, options)
+    {
+    }
+
+    internal EngineWorker(
+        ILogger<EngineWorker> logger,
+        ITradePublisher tradePublisher,
+        long? initialTradeId = null,
+        bool enableSnapshot = true,
+        int? shardCount = null,
+        EngineOptions? options = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        _tradeProducer = tradeProducer ?? throw new ArgumentNullException(nameof(tradeProducer));
+        _tradePublisher = tradePublisher ?? throw new ArgumentNullException(nameof(tradePublisher));
 
         _options = options ?? EngineOptions.FromEnvironment();
         _shardCount = shardCount is { } requested
@@ -144,9 +152,6 @@ public sealed class EngineWorker : BackgroundService
         else
             _tradeIdGenerator = new SnowflakeIdGenerator(_options.NodeId); // thread-safe
 
-        _callbackPool = new DeliveryCallbackPool(
-            65_536, reason => _logger.LogTradeProduceError(reason));
-
         _shards = new MatchingShard[_shardCount];
         for (var i = 0; i < _shardCount; i++)
             _shards[i] = new MatchingShard(this, i, _options.QueueCapacity);
@@ -164,7 +169,8 @@ public sealed class EngineWorker : BackgroundService
                     _options.OrderPoolSize ?? definition.PoolSize, _options.CompletedOrderWindow),
                 new PreTradeRiskChecker(
                     definition.MaxOrderQuantity, definition.MaxNotionalValue, definition.MaxPriceDeviation),
-                KafkaPartitioning.GetSymbolKey(definition.Symbol));
+                new TradeRoute(
+                    KafkaPartitioning.GetSymbolKey(definition.Symbol), Encoding.UTF8.GetBytes(definition.Symbol)));
         }
 
         _snapshotStore = new SnapshotStore(_options.SnapshotDirectory);
@@ -178,10 +184,8 @@ public sealed class EngineWorker : BackgroundService
         _sourceVerified = _startGate.IsSet;
     }
 
-    private int ShardIndexFor(in OrderEnvelope envelope)
-        => _shardCount == 1
-            ? 0
-            : ShardIndexFor(envelope.Order?.Symbol ?? envelope.CancelSymbol ?? InstrumentCatalog.DefaultSymbol);
+    private OrderQueue QueueFor(in QueuedOrder order)
+        => _shards[_shardCount == 1 ? 0 : ShardIndexFor(order.Symbol ?? InstrumentCatalog.DefaultSymbol)].Queue;
 
     private int ShardIndexFor(string symbol)
         => (int)(KafkaPartitioning.GetSymbolKey(symbol) % (uint)_shardCount);
@@ -306,13 +310,17 @@ public sealed class EngineWorker : BackgroundService
         => BinaryPrimitives.ReadInt64LittleEndian(SHA256.HashData(Encoding.UTF8.GetBytes(sourceId))) | 1;
 
     /// <summary>Returns false when the queue is full or the engine no longer accepts orders.</summary>
-    public bool TryEnqueueOrder(in OrderEnvelope envelope)
-        => _shards[ShardIndexFor(in envelope)].Queue.TryEnqueue(in envelope);
+    public bool TryEnqueueOrder(in OrderEnvelope envelope) => TryEnqueue(QueuedOrder.From(in envelope));
+
+    internal bool TryEnqueue(in QueuedOrder order) => QueueFor(in order).TryEnqueue(in order);
+
+    internal ValueTask EnqueueAsync(QueuedOrder order, CancellationToken token)
+        => QueueFor(in order).EnqueueAsync(order, token);
 
     public bool EnqueueOrder(Order order) => TryEnqueueOrder(new OrderEnvelope(order));
 
     public ValueTask EnqueueOrderAsync(OrderEnvelope envelope, CancellationToken token = default)
-        => _shards[ShardIndexFor(in envelope)].Queue.EnqueueAsync(envelope, token);
+        => EnqueueAsync(QueuedOrder.From(in envelope), token);
 
     public ValueTask EnqueueOrderAsync(Order order, CancellationToken token = default)
         => EnqueueOrderAsync(new OrderEnvelope(order), token);
@@ -433,14 +441,16 @@ public sealed class EngineWorker : BackgroundService
 
             while (true)
             {
-                ref readonly var envelope = ref queue.Peek();
-                if (!Unsafe.IsNullRef(in envelope))
+                ref readonly var queued = ref queue.Peek();
+                if (!Unsafe.IsNullRef(in queued))
                 {
                     spinner.Reset();
-                    ProcessEnvelope(in envelope, shard);
+                    Process(in queued, shard);
                     queue.Release();
                     continue;
                 }
+
+                shard.Trades.Flush();
 
                 // Exit only once KafkaWorker/StopAsync completed the input and it was drained.
                 if (queue.IsDrained) break;
@@ -475,21 +485,21 @@ public sealed class EngineWorker : BackgroundService
 
     private void RejectQueued(MatchingShard shard, string reason)
     {
-        // After a fault the first envelope is the one that failed; its caller is waiting as well.
+        // After a fault the first order is the one that failed; its caller is waiting as well.
         while (!shard.Queue.IsDrained)
         {
-            ref readonly var envelope = ref shard.Queue.Peek();
-            if (Unsafe.IsNullRef(in envelope))
+            ref readonly var queued = ref shard.Queue.Peek();
+            if (Unsafe.IsNullRef(in queued))
             {
                 Thread.Yield(); // a producer has reserved the slot and is about to publish it
                 continue;
             }
 
             // An order from the log is not lost: it is processed after the restart.
-            var isLogged = envelope.Ticket.Window is { Partition: >= 0 };
-            if (envelope.WantsAck)
-                Acknowledge(in envelope, new OrderAck(
-                    envelope.Order?.Id ?? envelope.CancelOrderId,
+            var isLogged = queued.Ticket.Window is { Partition: >= 0 };
+            if (queued.WantsAck)
+                Acknowledge(in queued, new OrderAck(
+                    queued.OrderId,
                     false,
                     isLogged ? OrderAck.OutcomeUnknown : (int)OrderResult.Rejected_InvalidOrder,
                     reason));
@@ -497,17 +507,18 @@ public sealed class EngineWorker : BackgroundService
         }
     }
 
-    private void Acknowledge(in OrderEnvelope envelope, in OrderAck ack)
+    private void Acknowledge(in QueuedOrder queued, in OrderAck ack)
     {
-        envelope.OnProcessed?.Invoke(ack);
-        if (envelope.CorrelationId != 0) AckRouter?.Route(envelope.CorrelationId, in ack);
+        queued.OnProcessed?.Invoke(ack);
+        if (queued.CorrelationId != 0) AckRouter?.Route(queued.CorrelationId, in ack);
     }
 
     private void Shutdown(MatchingShard shard, bool faulted)
     {
         try
         {
-            _tradeProducer.Flush(TimeSpan.FromSeconds(10));
+            shard.Trades.Flush();
+            _tradePublisher.WaitForDelivery(TimeSpan.FromSeconds(10));
         }
         catch (Exception ex)
         {
@@ -534,29 +545,31 @@ public sealed class EngineWorker : BackgroundService
         }
     }
 
-    private void ProcessEnvelope(in OrderEnvelope envelope, MatchingShard shard)
+    private void Process(in QueuedOrder queued, MatchingShard shard)
     {
-        using var activity = envelope.TraceContext == default
+        var details = queued.Details;
+        using var activity = details is null || details.TraceContext == default
             ? null
             : Instrumentation.ActivitySource.StartActivity(
-                "MatchingEngine.Match", ActivityKind.Internal, envelope.TraceContext);
+                "MatchingEngine.Match", ActivityKind.Internal, details.TraceContext);
 
         // KafkaWorker creates tickets in strict consume order. Direct/gRPC enqueues fall back.
-        var ticket = envelope.Ticket.Window is not null
-            ? envelope.Ticket
-            : _watermarkTracker.CreateTicket(envelope.KafkaOffset);
+        var ticket = queued.Ticket.Window is not null
+            ? queued.Ticket
+            : _watermarkTracker.CreateTicket(details?.KafkaOffset);
 
         if (_watermarkTracker.HasPermanentDeliveryFailure)
             throw new InvalidOperationException(
                 "Halting engine due to permanent Kafka trade delivery failure.");
 
-        if (envelope.Action == OrderAction.Cancel)
-            ProcessCancel(in envelope, shard);
-        else if (envelope.Order is { } order)
-            ProcessNewOrder(in order, in envelope, shard, activity, ticket);
+        shard.CurrentFills = 0;
+        if (queued.Action == QueuedAction.New)
+            ProcessNewOrder(in queued, shard, activity, in ticket);
+        else if (queued.Action == QueuedAction.Cancel)
+            ProcessCancel(in queued, shard);
 
-        // Skipped (unparsable or invalid) envelopes only advance the watermark.
-        ticket.Seal();
+        // Skipped (unparsable or invalid) orders only advance the watermark.
+        ticket.Seal(shard.CurrentFills);
 
         // Cancels and skips count too: they change the book or the replay position.
         if ((++shard.EnvelopesSinceSnapshot & SnapshotClockCheckMask) == 0 ||
@@ -564,65 +577,64 @@ public sealed class EngineWorker : BackgroundService
             SnapshotIfDue(shard);
     }
 
-    private void ProcessCancel(in OrderEnvelope envelope, MatchingShard shard)
+    private void ProcessCancel(in QueuedOrder queued, MatchingShard shard)
     {
-        var cancelSymbol = string.IsNullOrWhiteSpace(envelope.CancelSymbol)
+        var cancelSymbol = string.IsNullOrWhiteSpace(queued.Symbol)
             ? null
-            : envelope.CancelSymbol;
+            : queued.Symbol;
 
         if (_shardCount > 1 && cancelSymbol is null)
         {
-            Acknowledge(in envelope, new OrderAck(
-                envelope.CancelOrderId,
+            Acknowledge(in queued, new OrderAck(
+                queued.OrderId,
                 false,
                 (int)OrderResult.Rejected_InvalidOrder,
                 "Symbol is required for cancel in sharded mode"));
             return;
         }
 
-        var cancelled = CancelOrder(envelope.CancelOrderId, envelope.CancelAccountId, cancelSymbol, shard);
-        Acknowledge(in envelope, new OrderAck(
-            envelope.CancelOrderId,
+        var cancelled = CancelOrder(queued.OrderId, queued.AccountId, cancelSymbol, shard);
+        Acknowledge(in queued, new OrderAck(
+            queued.OrderId,
             cancelled,
             cancelled ? 0 : (int)OrderResult.Rejected_InvalidOrder,
             cancelled ? "Cancelled" : "Order not found"));
     }
 
     private void ProcessNewOrder(
-        in Order order,
-        in OrderEnvelope envelope,
+        in QueuedOrder queued,
         MatchingShard shard,
         Activity? activity,
-        DeliveryWatermarkTracker.OrderAckTicket ticket)
+        in DeliveryWatermarkTracker.OrderAckTicket ticket)
     {
         shard.OrdersProcessed++;
 
-        var symbol = string.IsNullOrWhiteSpace(order.Symbol) ? InstrumentCatalog.DefaultSymbol : order.Symbol;
-        if (!shard.Instruments.TryGetValue(symbol, out var instrument))
+        // Symbols of logged orders are shared strings, so a run of one instrument needs no look-up.
+        if ((shard.CurrentSymbol is null || !ReferenceEquals(queued.Symbol, shard.CurrentSymbol)) &&
+            !SelectInstrument(queued.Symbol, shard))
         {
             shard.OrdersRejectedByBook++;
-            if (envelope.WantsAck)
-                Acknowledge(in envelope, new OrderAck(
-                    order.Id, false, (int)OrderResult.Rejected_InvalidOrder, $"Unknown symbol '{symbol}'"));
+            if (queued.WantsAck)
+                Acknowledge(in queued, new OrderAck(
+                    queued.OrderId, false, (int)OrderResult.Rejected_InvalidOrder, $"Unknown symbol '{queued.Symbol}'"));
             return;
         }
 
+        ref readonly var instrument = ref shard.CurrentInstrument;
+        var order = queued.ToOrder();
         var referencePrice = ResolveReferencePrice(in order, instrument.Book);
         var riskStatus = instrument.RiskChecker.ValidateOrder(in order, referencePrice);
         if (riskStatus != RiskCheckResult.Passed)
         {
             shard.OrdersRejectedByRisk++;
-            if (envelope.WantsAck)
-                Acknowledge(in envelope, new OrderAck(
+            if (queued.WantsAck)
+                Acknowledge(in queued, new OrderAck(
                     order.Id, false, OrderAck.RiskRejectReasonBase + (int)riskStatus, riskStatus.ToString()));
             return;
         }
 
         shard.CurrentActivity = activity;
-        shard.CurrentSymbol = symbol;
-        shard.CurrentPartitionKey = instrument.PartitionKey;
         shard.CurrentTicket = ticket;
-        shard.CurrentFills = 0;
         shard.CurrentFilledQuantity = 0;
         shard.CurrentSelfTradeCancels = null;
 
@@ -631,10 +643,10 @@ public sealed class EngineWorker : BackgroundService
 
         var accepted = result is OrderResult.Success or OrderResult.PartiallyFilled_PoolExhausted;
         if (!accepted) shard.OrdersRejectedByBook++;
-        if (!envelope.WantsAck) return;
+        if (!queued.WantsAck) return;
 
         var rests = result == OrderResult.Success && order.ExecutionType == OrderExecutionType.Limit;
-        Acknowledge(in envelope, new OrderAck(
+        Acknowledge(in queued, new OrderAck(
             order.Id,
             accepted,
             (int)result,
@@ -644,73 +656,42 @@ public sealed class EngineWorker : BackgroundService
             shard.CurrentSelfTradeCancels));
     }
 
+    private static bool SelectInstrument(string? symbol, MatchingShard shard)
+    {
+        if (string.IsNullOrWhiteSpace(symbol)) symbol = InstrumentCatalog.DefaultSymbol;
+        if (!shard.Instruments.TryGetValue(symbol, out var instrument)) return false;
+
+        shard.CurrentSymbol = symbol;
+        shard.CurrentInstrument = instrument;
+        return true;
+    }
+
     private void PublishTrade(MatchingShard shard, in Trade trade)
     {
         shard.TradesMatched++;
         shard.CurrentFilledQuantity += trade.Quantity;
-        var ticket = shard.CurrentTicket;
+        ref readonly var ticket = ref shard.CurrentTicket;
+        var fill = shard.CurrentFills++;
 
         // An order from the log always produces the same trade IDs, however often a crash makes the
         // engine process it again. That is what lets consumers drop the repeats.
-        long tradeId, logId;
-        if (ticket.Offset >= 0)
+        var isLogged = ticket.Offset >= 0;
+        var message = new TradeMessage
         {
-            tradeId = TradeIdentity.Create(ticket.Window!.Partition, ticket.Offset, shard.CurrentFills++);
-            logId = Volatile.Read(ref _logId);
-        }
-        else
-        {
-            tradeId = _tradeIdGenerator?.NextId() ?? Interlocked.Increment(ref _nextTradeId);
-            logId = 0;
-        }
-
-        // Reuse is safe: Produce serializes the message before it returns.
-        var tradeProto = shard.ReusableTradeProto;
-        tradeProto.Id = tradeId;
-        tradeProto.LogId = logId;
-        tradeProto.MakerAccountId = trade.MakerAccountId;
-        tradeProto.TakerAccountId = trade.TakerAccountId;
-        tradeProto.MakerOrderId = trade.MakerOrderId;
-        tradeProto.TakerOrderId = trade.TakerOrderId;
-        tradeProto.Price = trade.Price;
-        tradeProto.Quantity = trade.Quantity;
-        tradeProto.Symbol = shard.CurrentSymbol;
-        tradeProto.Timestamp = trade.Timestamp;
-
-        var message = shard.ReusableTradeMessage;
-        message.Key = shard.CurrentPartitionKey;
-        message.Value = tradeProto;
-        if (shard.CurrentActivity is { Recorded: true } activity)
-        {
-            message.Headers = new Headers(); // sampled trades only
-            KafkaTracing.Inject(activity, message.Headers);
-        }
-        else
-        {
-            message.Headers = NoHeaders;
-        }
-
-        ticket.AddPendingTrade();
-        var callbackSlot = _callbackPool.RentOrFallback(ticket.Window, ticket.Seq, ticket.Generation);
-
-        while (true)
-            try
-            {
-                _tradeProducer.Produce(TradesPartition, message, callbackSlot.Handler);
-                return;
-            }
-            catch (ProduceException<long, TradeExecuted> ex)
-                when (ex.Error.Code == ErrorCode.Local_QueueFull)
-            {
-                _tradeProducer.Poll(TimeSpan.FromMilliseconds(1));
-            }
-            catch (ProduceException<long, TradeExecuted> ex)
-            {
-                _logger.LogTradeProduceError(ex.Error.Reason);
-                ticket.MarkTradeDelivered(isError: true);
-                _callbackPool.ReturnSlot(callbackSlot);
-                return;
-            }
+            Id = isLogged
+                ? TradeIdentity.Create(ticket.Window!.Partition, ticket.Offset, fill)
+                : _tradeIdGenerator?.NextId() ?? Interlocked.Increment(ref _nextTradeId),
+            LogId = isLogged ? Volatile.Read(ref _logId) : 0,
+            MakerAccountId = trade.MakerAccountId,
+            TakerAccountId = trade.TakerAccountId,
+            MakerOrderId = trade.MakerOrderId,
+            TakerOrderId = trade.TakerOrderId,
+            Price = trade.Price,
+            Quantity = trade.Quantity,
+            Symbol = shard.CurrentSymbol!,
+            Timestamp = trade.Timestamp
+        };
+        shard.Trades.Write(in message, shard.CurrentInstrument.Route, in ticket, shard.CurrentActivity);
     }
 
     private void SnapshotIfDue(MatchingShard shard)
@@ -885,9 +866,6 @@ internal static partial class EngineLogExtensions
         Message = "STATS: Processed: {Orders:N0} | Risk Rejected: {RiskRejected:N0} | Book Rejected: {BookRejected:N0} | Matches: {Trades:N0}")]
     public static partial void LogEngineStats(
         this ILogger logger, long orders, long riskRejected, long bookRejected, long trades);
-
-    [LoggerMessage(EventId = 104, Level = LogLevel.Warning, Message = "Failed to produce trade to Kafka: {Reason}")]
-    public static partial void LogTradeProduceError(this ILogger logger, string reason);
 
     [LoggerMessage(EventId = 105, Level = LogLevel.Warning, Message = "OrderBook snapshot write failed: {Message}")]
     public static partial void LogSnapshotWriteFailed(this ILogger logger, string message);

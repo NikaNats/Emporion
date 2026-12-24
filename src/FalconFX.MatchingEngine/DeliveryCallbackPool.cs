@@ -15,7 +15,6 @@ public sealed class DeliveryCallbackPool
         private readonly int _index;
         private DeliveryWatermarkTracker.PartitionWindow? _window;
         private long _ticketSeq;
-        private uint _ticketGeneration;
 
         internal Slot(DeliveryCallbackPool pool, int index)
         {
@@ -30,12 +29,10 @@ public sealed class DeliveryCallbackPool
 
         internal void Bind(
             DeliveryWatermarkTracker.PartitionWindow? window,
-            long ticketSeq,
-            uint ticketGeneration)
+            long ticketSeq)
         {
             _window = window;
             _ticketSeq = ticketSeq;
-            _ticketGeneration = ticketGeneration;
         }
 
         private void OnReport(DeliveryReport<long, TradeExecuted> report)
@@ -45,7 +42,7 @@ public sealed class DeliveryCallbackPool
             if (isError)
                 _pool._onError(error.Reason);
 
-            _window?.MarkTradeDelivered(_ticketSeq, _ticketGeneration, isError);
+            _window?.MarkTradeDelivered(_ticketSeq, isError);
 
             _window = null;
             _pool.Return(_index);
@@ -76,8 +73,7 @@ public sealed class DeliveryCallbackPool
 
     internal Slot RentOrFallback(
         DeliveryWatermarkTracker.PartitionWindow? window,
-        long ticketSeq,
-        uint ticketGeneration)
+        long ticketSeq)
     {
         lock (_lock)
         {
@@ -85,14 +81,14 @@ public sealed class DeliveryCallbackPool
             {
                 var idx = _freeIndices[--_freeTop];
                 var slot = _slots[idx];
-                slot.Bind(window, ticketSeq, ticketGeneration);
+                slot.Bind(window, ticketSeq);
                 return slot;
             }
         }
 
         // Rare fallback when more trades are in flight simultaneously than pool capacity.
         var fallback = new Slot(this, -1);
-        fallback.Bind(window, ticketSeq, ticketGeneration);
+        fallback.Bind(window, ticketSeq);
         return fallback;
     }
 

@@ -12,11 +12,11 @@ A production-grade **High-Frequency Trading (HFT) Simulation** engine built on *
 
 The engine is a **deterministic state machine over the `orders` log**. After a crash it continues from its last snapshot and produces the same trades with the same IDs, so the trades topic can contain repeats but PostgreSQL stores every trade once. Offsets advance only across a contiguous prefix of orders whose trades were acknowledged by the broker, and only up to the last durable, SHA-256-checked OrderBook snapshot. Trades reach PostgreSQL before any ticker is published to Redis. `InsertedAt` is stamped by `clock_timestamp()` in the inserting statement, just before `COMMIT`, so the derived latency does not include the commit flush.
 
-The matching thread does not allocate per order (asserted by a test with a stub producer), and orders are read from Kafka without allocating. What remains is the Kafka client's delivery report, about 400 bytes per trade. Sampled traces add headers. Delivery tickets live in a value-type ring buffer, callback handlers come from a pre-allocated pool, and order IDs are tracked in an open-addressed primitive map. gRPC streams are bounded and rate limited, and account IDs are bound to JWT claims.
+Reading orders, matching them and writing the trades to Kafka allocates about 0.3 bytes per order. The engine calls librdkafka, the native library inside the Kafka client, directly and in batches, so no objects are created per message; tests cover both directions. Sampled traces are the exception, because their headers allocate. Delivery tickets live in a value-type ring buffer, callback handlers come from a pre-allocated pool, and order IDs are tracked in an open-addressed primitive map. gRPC streams are bounded and rate limited, and account IDs are bound to JWT claims.
 
 ## 🎯 Overview
 
-FalconFX simulates an electronic trading ecosystem. Measured on .NET 11 on one laptop (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the matching engine thread processes **~3.0 million orders per second** when fed from memory, without allocating per order; the order book takes **~33 ns per order** in a mixed-price BenchmarkDotNet run; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~1.8 s (~27,000 orders per second)** on a single local broker. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
+FalconFX simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the engine reads orders from Kafka, matches them and writes the trades back at **~1.0 million orders per second**; the order book takes **~35 ns per order** in a mixed-price BenchmarkDotNet run; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~0.94 s (~53,000 orders per second)**. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
 
 The system employs zero-allocation matching algorithms, lock-free data structures, and event-driven architecture to maintain performance, durability, and observability.
 
@@ -134,8 +134,9 @@ The core matching engine minimizes GC pressure through targeted memory managemen
 - **O(1) Bitset BBO**: A three-level 64-bit `PriceLevelBitset` uses hardware TZCNT/LZCNT for loop-free best-bid/ask discovery across up to 262,144 levels.
 - **Single-Writer Matching Core**: A dedicated foreground-priority `Thread` with spin-then-park wakeup; cancels and mutations all flow through a pre-allocated lock-free ring queue, never from gRPC/Kestrel threads.
 - **Instrument Isolation**: Per-symbol books and per-symbol risk limits; unknown symbols are rejected rather than silently matched as EURUSD.
-- **Low-Allocation Delivery Tracking**: A generation-checked value-type ticket ring, pooled delivery-report handlers, reused trade messages and reused serialization buffers.
-- **Allocation-Free Order Reading**: `OrderLogReader` polls the Kafka client's own native consumer and decodes protobuf in place. If a future client version changes those internals, it logs a warning and uses the public API, which is correct but allocates; a test fails first.
+- **Lock-Free Delivery Tracking**: Confirmations are counted with atomic operations in recycled blocks, so the matching thread and the Kafka threads do not wait for each other.
+- **Batched Trade Publishing**: `KafkaTradePublisher` encodes trades into reused memory and hands them to librdkafka up to 256 at a time. It sends what it has as soon as no order is waiting, so batching adds no delay.
+- **Allocation-Free Reading**: `KafkaLogReader` takes messages in batches from the Kafka client's own native consumer and decodes protobuf in place, for orders in the engine and for trades in TradeProcessor. If a future client version changes those internals, it logs a warning and uses the public API, which is correct but allocates; a test fails first.
 - **Duplicate Protection**: Order IDs are unique per account. The last 32,768 to 65,536 finished orders per instrument are remembered, so a resent order is rejected instead of trading twice.
 - **PrimitiveOrderMap**: Open-addressed `(order ID, account ID) → int` map with backward-shift deletion: tight probe chains and no tombstones.
 
@@ -159,6 +160,7 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
   - Configurable linger times for batching.
 - **Commit-Then-Publish**: Redis ticker updates are awaited and published only after the PostgreSQL transaction commits, so clients never see phantom ticks.
 - **Deterministic Partitioning**: Orders and trades are keyed by a deterministic FNV-1a symbol hash, preserving strict per-symbol FIFO across a six-partition topic.
+- **.NET 11 and C# 15**: All projects are compiled with runtime-async, where the runtime suspends async methods itself instead of using compiler-generated state machines. Collection expression arguments (`[with(...)]`) set comparers and capacities.
 - **Runtime Tuning**: TieredPGO; Server GC in the engine, TradeProcessor and Gateway (workstation GC in MarketMaker to save memory); the matching engine runs in `SustainedLowLatency` mode.
 - **Optional CPU Affinity / Sharding**: Set `Engine:PinCore` to pin the matching core (Windows and Linux). `Engine:ShardCount` (>1) creates one dedicated thread per instrument shard. Sharded mode cannot snapshot, so the engine refuses to start unless `Engine:AllowVolatileSharding=true` accepts that resting orders are lost on restart.
 - **SignalR MessagePack**: The binary protocol is offered alongside JSON; `index.html` uses JSON.
@@ -194,33 +196,31 @@ Distributed tracing and metrics via OpenTelemetry:
 
 ## 🏆 Performance Metrics
 
-Medians of repeated runs on .NET 11, with a stub producer or a single local Kafka broker as noted:
+Medians of repeated runs, with the range in brackets. Measured 2026-12-24 on .NET 11.0.1 (Linux) in a cloud container with 4 vCPUs of an Intel Xeon at 2.10 GHz. Kafka and PostgreSQL run in the same container.
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| **Order Book (L1)** | ~33 ns/order, 0 B | BenchmarkDotNet, 1,000 mixed-price orders |
-| **Tick-to-Trade (L0)** | ~14.6 M orders/sec, p50 65 ns | Risk check + match on one pinned core; percentiles of 1,000-order batch averages |
-| **Matching Engine Thread** | ~3.0 M orders/sec | Fed from memory; excludes Kafka and protobuf |
-| **Internal Pipeline (L2)** | ~1.7 M orders/sec | Protobuf parsing + Channels + engine thread |
-| **System E2E Throughput (L3)** | ~27,100 orders/sec (24,400–27,300) | 50,000-order burst through Kafka and PostgreSQL |
-| **E2E Elapsed Time / Order** | ~37 μs | Inverse throughput, **not** per-order latency |
-| **Trade → DB Latency (p50/p95/p99)** | 1,009 / 1,315 / 1,329 ms | Under the burst, so mostly queueing; excludes commit flush |
-| **Memory Allocation** | 0.00 bytes/order (0.06 with snapshots) | Engine thread measurement; excludes Kafka consume and serialization |
-| **GC Collections** | 0 Gen0 / 0 Gen2 | During 3,000,000 timed orders in the engine thread measurement |
+| **Kafka to Kafka** | ~1,023,000 orders/sec (914,000–1,068,000) | 2,000,000 orders read, matched, 888,389 trades written |
+| **System E2E Throughput (L3)** | ~53,000 orders/sec (45,900–56,300) | 50,000-order burst through Kafka and PostgreSQL |
+| **E2E Elapsed Time / Order** | ~19 μs | Inverse throughput, **not** per-order latency |
+| **Trade → DB Latency (p50/p95/p99)** | 349 / 447 / 466 ms | Under the burst, so mostly queueing; excludes commit flush |
+| **Order Book (L1)** | ~35 ns/order, 0 B | BenchmarkDotNet, 1,000 mixed-price orders |
+| **Tick-to-Trade (L0)** | ~3.5 M orders/sec, p50 252 ns | Risk check + match in a book of 1,000,000 orders; percentiles of 1,000-order batch averages |
+| **Matching Engine Thread** | ~1.7–1.8 M orders/sec, 0 B | Fed from memory; excludes Kafka and protobuf |
+| **Internal Pipeline (L2)** | ~784,000 orders/sec | Protobuf parsing + queue + engine thread; short run, includes JIT warm-up |
 
-*Measured 2026-11-29 on an Intel Core i7-12700H (14C/20T), Windows 11 Pro, .NET 11.0.0. See [BENCHMARKS.md](BENCHMARKS.md) for the .NET 10 comparison and how to reproduce.*
+Earlier versions of this table came from a laptop with an Intel Core i7-12700H, which is several times faster in the in-memory rows. Those figures are still in [BENCHMARKS.md](BENCHMARKS.md), next to the .NET 10 comparison and how to reproduce all of this. Do not compare numbers across the two machines.
 
-### Kafka to Kafka
+### Kafka to Kafka, before and after
 
-2,000,000 orders read from Kafka, matched, and 888,389 trades written back, on a 4-vCPU cloud container shared with the broker. Medians of three alternating runs:
+Same machine and data, five runs per version, alternating. **Before** is the previous version of `main`:
 
 | | Before | After |
 |---|---:|---:|
-| Orders per second | 165,600 | 433,100 (388,800–476,900) |
-| Allocated per order | 1,047 B | 176 B |
-| Total GC pause | 515 ms | 117 ms |
-
-The table above was measured before these changes on another machine and has not been repeated there.
+| Orders per second | 471,600 (447,900–480,400) | 1,022,700 (914,300–1,068,200) |
+| Allocated per order | 178 B | 0.3 B |
+| Total GC pause | 83 ms | 0 ms (0–6) |
+| CPU time per order | 4.75 µs | 2.13 µs |
 
 ## 📦 Project Structure
 
@@ -247,7 +247,7 @@ FalconFX/
 │   │   ├── InstrumentCatalog.cs    # Price bands, risk limits, capacity
 │   │   ├── SnapshotStore.cs        # Snapshot format + atomic persistence
 │   │   ├── KafkaWorker.cs          # Consumer, offset drain, coordinated shutdown
-│   │   ├── OrderLogReader.cs       # Allocation-free Kafka reads
+│   │   ├── KafkaTradePublisher.cs  # Batched, allocation-free trade writes
 │   │   ├── OrderQueue.cs           # Lock-free queue into the matching thread
 │   │   ├── CompletedOrders.cs      # Memory of finished order IDs
 │   │   ├── OrderBook.cs            # Matching, O(1) cancel, STP, snapshot I/O
@@ -495,6 +495,8 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ Snapshot restore, quarantine and delivery waiting; engine restart against a real broker
 - ✅ Cancel ownership, order validation, gRPC back-pressure and rate limiting, fail-closed Kafka security
 - ✅ No per-order allocation on the matching thread (stub producer)
+- ✅ Native batch publishing against a real broker: order, delivery reports, full send queue, trace headers
+- ✅ Trace headers do not accumulate in reused messages
 - ✅ Full-pipeline E2E and pause/resume chaos tests (Docker required)
 
 ## 📈 Monitoring & Observability

@@ -16,12 +16,10 @@ public class DeliveryWatermarkTrackerTests
         var tracker = new DeliveryWatermarkTracker();
         var ticket = tracker.CreateTicket(new TopicPartitionOffset(Partition, 7));
 
-        ticket.AddPendingTrade();
-        ticket.AddPendingTrade();
         ticket.MarkTradeDelivered(isError: false);
         tracker.ReadyOffsets.Should().BeEmpty("the ticket is not sealed yet");
 
-        ticket.Seal();
+        ticket.Seal(trades: 2);
         tracker.ReadyOffsets.Should().BeEmpty("one trade is still outstanding");
 
         ticket.MarkTradeDelivered(isError: false);
@@ -34,8 +32,7 @@ public class DeliveryWatermarkTrackerTests
         var tracker = new DeliveryWatermarkTracker();
         var ticket = tracker.CreateTicket(new TopicPartitionOffset(Partition, 3));
 
-        ticket.AddPendingTrade();
-        ticket.Seal();
+        ticket.Seal(trades: 1);
         ticket.MarkTradeDelivered(isError: true);
 
         tracker.ReadyOffsets.Should().BeEmpty();
@@ -48,8 +45,7 @@ public class DeliveryWatermarkTrackerTests
         var p = new TopicPartition("orders", 0);
 
         var t0 = tracker.CreateTicket(new TopicPartitionOffset(p, 0));
-        t0.AddPendingTrade();
-        t0.Seal();
+        t0.Seal(trades: 1);
 
         // Offset 1 has zero trades and completes immediately, but MUST NOT jump past 0.
         var t1 = tracker.CreateTicket(new TopicPartitionOffset(p, 1));
@@ -62,8 +58,7 @@ public class DeliveryWatermarkTrackerTests
 
         // Offset 2 faults; offset 3 completes. The watermark MUST remain at 1.
         var t2 = tracker.CreateTicket(new TopicPartitionOffset(p, 2));
-        t2.AddPendingTrade();
-        t2.Seal();
+        t2.Seal(trades: 1);
         t2.MarkTradeDelivered(isError: true);
 
         var t3 = tracker.CreateTicket(new TopicPartitionOffset(p, 3));
@@ -83,7 +78,6 @@ public class DeliveryWatermarkTrackerTests
         for (var i = 0; i < count; i++)
         {
             tickets[i] = tracker.CreateTicket(new TopicPartitionOffset(p, i));
-            tickets[i].AddPendingTrade();
         }
 
         tracker.HasUnconfirmedDeliveries.Should().BeTrue();
@@ -91,7 +85,7 @@ public class DeliveryWatermarkTrackerTests
         for (var i = 0; i < count; i++)
         {
             tickets[i].MarkTradeDelivered(isError: false);
-            tickets[i].Seal();
+            tickets[i].Seal(trades: 1);
         }
 
         tracker.ReadyOffsets[p].Should().Be(count - 1);
@@ -109,8 +103,7 @@ public class DeliveryWatermarkTrackerTests
         for (var i = 0; i < initialCapacity; i++)
         {
             var seed = tracker.CreateTicket(new TopicPartitionOffset(p, i));
-            seed.AddPendingTrade();
-            seed.Seal();
+            seed.Seal(trades: 1);
             seed.MarkTradeDelivered(isError: false);
         }
 
@@ -121,13 +114,12 @@ public class DeliveryWatermarkTrackerTests
         for (var i = 0; i < pending.Length; i++)
         {
             pending[i] = tracker.CreateTicket(new TopicPartitionOffset(p, initialCapacity + i));
-            pending[i].AddPendingTrade();
         }
 
         for (var i = 0; i < pending.Length; i++)
         {
             pending[i].MarkTradeDelivered(isError: false);
-            pending[i].Seal();
+            pending[i].Seal(trades: 1);
         }
 
         tracker.ReadyOffsets[p].Should().Be(initialCapacity + pending.Length - 1);
@@ -150,8 +142,7 @@ public class DeliveryWatermarkTrackerTests
         for (var i = 0; i < inFlight; i++)
         {
             tickets[i] = tracker.CreateTicket(new TopicPartitionOffset(p, 500 + i));
-            tickets[i].AddPendingTrade();
-            tickets[i].Seal();
+            tickets[i].Seal(trades: 1);
         }
 
         for (var i = 0; i < inFlight; i++)
@@ -168,8 +159,7 @@ public class DeliveryWatermarkTrackerTests
         var p = new TopicPartition("orders", 0);
 
         var t0 = tracker.CreateTicket(new TopicPartitionOffset(p, 0));
-        t0.AddPendingTrade();
-        t0.Seal();
+        t0.Seal(trades: 1);
 
         tracker.HasUnconfirmedDeliveries.Should().BeTrue();
         tracker.HasPermanentDeliveryFailure.Should().BeFalse();
@@ -178,8 +168,7 @@ public class DeliveryWatermarkTrackerTests
         tracker.HasUnconfirmedDeliveries.Should().BeFalse();
 
         var t1 = tracker.CreateTicket(new TopicPartitionOffset(p, 1));
-        t1.AddPendingTrade();
-        t1.Seal();
+        t1.Seal(trades: 1);
         t1.MarkTradeDelivered(isError: true);
 
         tracker.HasUnconfirmedDeliveries.Should().BeTrue();
@@ -196,7 +185,6 @@ public class DeliveryWatermarkTrackerTests
         for (var i = 0; i < iterations; i++)
         {
             var ticket = tracker.CreateTicket(new TopicPartitionOffset(partition, i));
-            ticket.AddPendingTrade();
 
             using var startGate = new ManualResetEventSlim(false);
 
@@ -207,7 +195,7 @@ public class DeliveryWatermarkTrackerTests
             }, TestContext.Current.CancellationToken);
 
             startGate.Set();
-            ticket.Seal();
+            ticket.Seal(trades: 1);
 
             await callbackTask;
         }
@@ -251,5 +239,51 @@ public class DeliveryWatermarkTrackerTests
             tracker.CreateTicket(new TopicPartitionOffset(Partition, offset)).Seal();
 
         tracker.ReadyOffsets[Partition].Should().Be(9);
+    }
+
+    [Fact]
+    public async Task ConsumerMatcherAndConfirmations_ShouldWorkConcurrently()
+    {
+        const int count = 1_000_000;
+        var token = TestContext.Current.CancellationToken;
+        var tracker = new DeliveryWatermarkTracker();
+        var window = tracker.WindowFor(Partition);
+        var tickets = System.Threading.Channels.Channel.CreateUnbounded<DeliveryWatermarkTracker.OrderAckTicket>();
+        var trades = System.Threading.Channels.Channel.CreateUnbounded<long>();
+
+        var consumer = Task.Run(() =>
+        {
+            for (var offset = 0; offset < count; offset++) tickets.Writer.TryWrite(window.Enqueue(offset));
+            tickets.Writer.Complete();
+        }, token);
+        var matcher = Task.Run(async () =>
+        {
+            await foreach (var ticket in tickets.Reader.ReadAllAsync(token))
+            {
+                var fills = (int)(ticket.Offset % 3);
+                for (var i = 0; i < fills; i++) trades.Writer.TryWrite(ticket.Seq);
+                ticket.Seal(fills);
+            }
+
+            trades.Writer.Complete();
+        }, token);
+        var confirmations = Task.Run(async () =>
+        {
+            await foreach (var seq in trades.Reader.ReadAllAsync(token)) window.MarkTradesDelivered([seq], false);
+        }, token);
+
+        var all = Task.WhenAll(consumer, matcher, confirmations);
+        long last = -1;
+        while (!all.IsCompleted)
+        {
+            var now = window.ContiguousOffset;
+            now.Should().BeGreaterThanOrEqualTo(last);
+            last = now;
+            await Task.Yield();
+        }
+
+        await all;
+        window.ContiguousOffset.Should().Be(count - 1);
+        window.HasInFlight.Should().BeFalse();
     }
 }

@@ -20,6 +20,10 @@ public sealed class KafkaWorker : BackgroundService
     private const string TradesTopic = "trades";
     private const string ServiceName = "KafkaWorker";
     private const int OffsetDrainIntervalMessages = 1_000;
+
+    /// <summary>The clock is only read once per this many messages.</summary>
+    private const int DrainClockCheckMask = 63;
+
     private static readonly TimeSpan OffsetDrainIntervalTime = TimeSpan.FromMilliseconds(100);
 
     private readonly IConfiguration _config;
@@ -105,8 +109,10 @@ public sealed class KafkaWorker : BackgroundService
         }
 
         consumer.Assign(start);
-        var reader = new OrderLogReader(
-            consumer, new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)]), _readHeaders);
+        using var reader = new KafkaLogReader<OrderMessage>(
+            consumer,
+            new OrderMessageDeserializer(new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)])),
+            _readHeaders);
         if (!reader.IsNative) _logger.LogManagedConsume();
         _logger.LogConsumerLoopStarted();
 
@@ -118,7 +124,7 @@ public sealed class KafkaWorker : BackgroundService
         void DrainIfDue(bool force)
         {
             if (!force && ++sinceLastDrain < OffsetDrainIntervalMessages &&
-                drainClock.Elapsed < OffsetDrainIntervalTime)
+                ((sinceLastDrain & DrainClockCheckMask) != 0 || drainClock.Elapsed < OffsetDrainIntervalTime))
                 return;
 
             DrainProcessedOffsets(consumer);
@@ -148,10 +154,10 @@ public sealed class KafkaWorker : BackgroundService
                             nextOffsets[partition] = offset + 1;
 
                             // The ticket is created in strict consumption order, before any shard can
-                            // process the envelope out of order.
-                            var envelope = ToEnvelope(in logged, windows[partition].Enqueue(offset));
-                            if (!_engine.TryEnqueueOrder(in envelope))
-                                await _engine.EnqueueOrderAsync(envelope, token).ConfigureAwait(false);
+                            // process the order out of order.
+                            var order = ToQueuedOrder(in logged, windows[partition].Enqueue(offset));
+                            if (!_engine.TryEnqueue(in order))
+                                await _engine.EnqueueAsync(order, token).ConfigureAwait(false);
                         }
 
                         found = reader.TryRead(0, out logged);
@@ -201,10 +207,15 @@ public sealed class KafkaWorker : BackgroundService
             }
 
             DrainProcessedOffsets(consumer);
+            reader.Dispose(); // closing the consumer waits for messages that were read ahead
 
             try
             {
                 consumer.Commit();
+            }
+            catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_NoOffset)
+            {
+                // Everything was already committed.
             }
             catch (Exception ex)
             {
@@ -225,49 +236,38 @@ public sealed class KafkaWorker : BackgroundService
     }
 
     /// <summary>
-    ///     Validates one order. Messages that cannot be executed become skip envelopes, so their
+    ///     Validates one order. Messages that cannot be executed are queued as skips, so their
     ///     offsets are stored only after all earlier orders were processed.
     /// </summary>
-    private OrderEnvelope ToEnvelope(
-        in LoggedOrder logged,
-        DeliveryWatermarkTracker.OrderAckTicket ticket)
+    private QueuedOrder ToQueuedOrder(in LoggedMessage<OrderMessage> logged, DeliveryWatermarkTracker.OrderAckTicket ticket)
     {
-        ref readonly var order = ref logged.Order;
+        ref readonly var order = ref logged.Value;
         if (order.IsMalformed)
         {
             _logger.LogKafkaBadMessage(ticket.Window!.Partition, ticket.Offset);
-            return OrderEnvelope.Skip(null, ticket);
+            return new QueuedOrder { Ticket = ticket };
         }
 
         if (OrderRequestValidator.Validate(order.Action, order.Side, order.OrderType, order.Symbol) is { } error)
         {
             _logger.LogKafkaInvalidOrder(order.Id, error);
-            return OrderEnvelope.Skip(null, ticket);
+            return new QueuedOrder { Ticket = ticket };
         }
 
-        var traceContext = KafkaTracing.Extract(logged.Headers);
-
-        if (order.Action == OrderAction.Cancel)
-            return OrderEnvelope.Cancel(
-                order.Id,
-                order.AccountId,
-                order.Symbol,
-                traceContext: traceContext,
-                ticket: ticket,
-                correlationId: order.CorrelationId);
-
-        return new OrderEnvelope(
-            new Order(
-                order.Id,
-                (OrderSide)order.Side,
-                order.Price,
-                order.Quantity,
-                order.AccountId,
-                order.Symbol,
-                (OrderExecutionType)order.OrderType),
-            TraceContext: traceContext,
-            Ticket: ticket,
-            CorrelationId: order.CorrelationId);
+        return new QueuedOrder
+        {
+            Action = order.Action == OrderAction.Cancel ? QueuedAction.Cancel : QueuedAction.New,
+            OrderId = order.Id,
+            AccountId = order.AccountId,
+            Price = order.Price,
+            Quantity = order.Quantity,
+            Side = (OrderSide)order.Side,
+            ExecutionType = (OrderExecutionType)order.OrderType,
+            Symbol = order.Symbol,
+            CorrelationId = order.CorrelationId,
+            Ticket = ticket,
+            Details = logged.Headers is null ? null : QueuedOrderDetails.Create(KafkaTracing.Extract(logged.Headers))
+        };
     }
 
     private void DrainProcessedOffsets(IConsumer<Ignore, OrderMessage> consumer)
@@ -315,6 +315,6 @@ internal static partial class KafkaWorkerLogExtensions
     public static partial void LogKafkaInvalidOrder(this ILogger logger, long orderId, string reason);
 
     [LoggerMessage(EventId = 211, Level = LogLevel.Warning,
-        Message = "The Kafka client's native bindings were not found; orders are read through its public API, which allocates per order.")]
+        Message = "The Kafka client's native handle was not found; orders are read through its public API, which allocates per order.")]
     public static partial void LogManagedConsume(this ILogger logger);
 }

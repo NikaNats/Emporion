@@ -90,6 +90,10 @@ public sealed class KafkaOrderLog : IOrderLog, IOrderAckRouter, IDisposable
         finally
         {
             message.Value = null!;
+
+            // The tracing wrapper around the producer adds its headers to the list it is given. A
+            // reused list would grow with every traced order and be sent along each time.
+            if (message.Headers.Count > 0) message.Headers = [];
         }
     }
 

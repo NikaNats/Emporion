@@ -1,52 +1,51 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using Confluent.Kafka;
 
 namespace FalconFX.MatchingEngine;
 
 /// <summary>
-///     Tracks every consumed Kafka offset per partition in strict FIFO arrival order using a
-///     value-type ring buffer (no per-order heap allocation). The high-water mark advances
-///     only across contiguous completed, non-faulted orders and is capped by the last durable
-///     snapshot when snapshotting is enabled. Orders that did not come from Kafka are tracked in
-///     a separate window so snapshots can also wait for their trades.
+///     Tracks every consumed Kafka offset per partition in strict FIFO arrival order without
+///     allocating per order. The high-water mark advances only across contiguous completed,
+///     non-faulted orders and is capped by the last durable snapshot when snapshotting is enabled.
+///     Orders that did not come from Kafka are tracked in a separate window so snapshots can also
+///     wait for their trades.
 /// </summary>
 public sealed class DeliveryWatermarkTracker
 {
     internal struct TicketEntry
     {
         public long Offset;
-        public uint Generation;
-        public int PendingTrades;
-        public byte Sealed;
-        public byte Faulted;
-        public byte Completed;
+
+        /// <summary>
+        ///     Unconfirmed trades, plus <see cref="Unsealed" /> while the order is being processed. The
+        ///     order is complete at 0.
+        /// </summary>
+        public int Pending;
+
+        public const int Unsealed = 1 << 30;
     }
 
-    /// <summary>
-    ///     Value-type handle to a ring slot. Stores the monotonic sequence (not a masked index)
-    ///     so a callback remains valid after the ring grows or wraps.
-    /// </summary>
-    public readonly struct OrderAckTicket
+    /// <summary>Value-type handle to the entry of one order.</summary>
+    public struct OrderAckTicket
     {
-        internal readonly PartitionWindow? Window;
-        internal readonly long Seq;
-        internal readonly uint Generation;
+        internal PartitionWindow? Window;
+        internal long Seq;
 
         /// <summary>Kafka offset of the order, or -1 for an order that did not come from Kafka.</summary>
-        internal readonly long Offset;
+        internal long Offset;
 
-        internal OrderAckTicket(PartitionWindow? window, long seq, uint generation, long offset)
+        internal OrderAckTicket(PartitionWindow? window, long seq, long offset)
         {
-            Offset = offset;
             Window = window;
             Seq = seq;
-            Generation = generation;
+            Offset = offset;
         }
 
-        public void AddPendingTrade() => Window?.AddPending(Seq, Generation);
-        public void Seal() => Window?.Seal(Seq, Generation);
-        public void MarkTradeDelivered(bool isError)
-            => Window?.MarkTradeDelivered(Seq, Generation, isError);
+        /// <summary>The order is processed and caused this many trades, some of which may be confirmed already.</summary>
+        public readonly void Seal(int trades = 0) => Window?.Seal(Seq, trades);
+
+        public readonly void MarkTradeDelivered(bool isError) => Window?.MarkTradeDelivered(Seq, isError);
     }
 
     /// <summary>
@@ -63,169 +62,183 @@ public sealed class DeliveryWatermarkTracker
         long Seq,
         long Offset);
 
+    /// <summary>
+    ///     The orders of one partition between "consumed" and "all trades confirmed". The consumer adds
+    ///     entries, the matching thread seals them and the Kafka client's thread confirms their trades.
+    ///     These three only touch the entry itself with atomic operations. The lock is for advancing the
+    ///     watermark, which happens when somebody asks for it, and once per <see cref="ChunkSize" /> orders.
+    /// </summary>
     internal sealed class PartitionWindow(DeliveryWatermarkTracker owner, int partition)
     {
+        private const int ChunkBits = 12;
+        private const int ChunkSize = 1 << ChunkBits;
+
         /// <summary>Partition of the orders topic, or -1 for orders that did not come from Kafka.</summary>
         public int Partition => partition;
 
         private readonly Lock _lock = new();
-        private TicketEntry[] _ring = new TicketEntry[4096];
+
+        /// <summary>
+        ///     Ring of chunks, indexed by the upper bits of the sequence. It is replaced when it grows, but
+        ///     both versions refer to the same chunks, so other threads may still use the old one.
+        /// </summary>
+        private TicketEntry[]?[] _chunks = new TicketEntry[4][];
+
+        private readonly Stack<TicketEntry[]> _freeChunks = new();
         private long _head;
         private long _tail;
-        private uint _nextGeneration = 1;
         private long _contiguousOffset = -1;
         private long _snapshotCap = -1;
         private long _lastStoredNextOffset = -1;
         private long _lastSealedSeq = -1;
         private long _lastSealedOffset = -1;
 
-        public bool HasContiguousOffset => Volatile.Read(ref _contiguousOffset) >= 0;
-        public long ContiguousOffset => Volatile.Read(ref _contiguousOffset);
+        public long ContiguousOffset
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    Advance();
+                    return _contiguousOffset;
+                }
+            }
+        }
 
         public bool HasInFlight
         {
             get
             {
                 lock (_lock)
+                {
+                    Advance();
                     return _tail != _head;
+                }
             }
         }
 
+        /// <summary>Only one thread at a time may add entries.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public OrderAckTicket Enqueue(long offset)
         {
-            lock (_lock)
-            {
-                if (_tail - _head >= _ring.Length)
-                {
-                    // Amortized growth: re-place live entries at their NEW absolute ring
-                    // positions. Tickets carry seq, so callbacks keep working after this.
-                    var old = _ring;
-                    var grown = new TicketEntry[old.Length * 2];
-                    for (long i = _head; i < _tail; i++)
-                        grown[(int)(i & (grown.Length - 1))] = old[(int)(i & (old.Length - 1))];
-                    _ring = grown;
-                }
+            var seq = _tail;
+            if ((seq & (ChunkSize - 1)) == 0) AddChunk(seq);
 
-                var seq = _tail;
-                var generation = _nextGeneration++;
-                if (_nextGeneration == 0) _nextGeneration = 1;
-
-                ref var entry = ref _ring[(int)(seq & (_ring.Length - 1))];
-                entry.Offset = offset;
-                entry.Generation = generation;
-                entry.PendingTrades = 0;
-                entry.Sealed = 0;
-                entry.Faulted = 0;
-                entry.Completed = 0;
-
-                _tail++;
-                return new OrderAckTicket(this, seq, generation, offset);
-            }
+            ref var entry = ref Entry(seq);
+            entry.Offset = offset;
+            entry.Pending = TicketEntry.Unsealed;
+            Volatile.Write(ref _tail, seq + 1);
+            return new OrderAckTicket(this, seq, offset);
         }
 
-        // The index is ALWAYS derived from the current ring size, so growth and wrap-around
-        // cannot leave a delivery report pointing at the wrong slot.
-        private bool Matches(long seq, uint generation)
-            => _ring[(int)(seq & (_ring.Length - 1))].Generation == generation;
-
-        private ref TicketEntry Entry(long seq) => ref _ring[(int)(seq & (_ring.Length - 1))];
-
-        public void AddPending(long seq, uint generation)
-        {
-            lock (_lock)
-                if (Matches(seq, generation))
-                    unchecked { Entry(seq).PendingTrades++; }
-        }
-
-        public void MarkTradeDelivered(long seq, uint generation, bool isError)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void AddChunk(long seq)
         {
             lock (_lock)
             {
-                if (!Matches(seq, generation)) return;
-                ref var entry = ref Entry(seq);
-                if (isError) entry.Faulted = 1;
-                entry.PendingTrades--;
-                if (entry.PendingTrades == 0 && entry.Sealed == 1)
+                Advance();
+                var first = _head >> ChunkBits;
+                var added = seq >> ChunkBits;
+                if (added - first >= _chunks.Length)
                 {
-                    entry.Completed = 1;
-                    Complete();
+                    var grown = new TicketEntry[_chunks.Length * 2][];
+                    for (var i = first; i < added; i++)
+                        grown[(int)i & (grown.Length - 1)] = _chunks[(int)i & (_chunks.Length - 1)]!;
+                    Volatile.Write(ref _chunks, grown);
                 }
+
+                _chunks[(int)added & (_chunks.Length - 1)] =
+                    _freeChunks.TryPop(out var chunk) ? chunk : new TicketEntry[ChunkSize];
             }
         }
 
-        public void Seal(long seq, uint generation)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ref TicketEntry Entry(long seq)
         {
-            lock (_lock)
-            {
-                if (!Matches(seq, generation)) return;
-                ref var entry = ref Entry(seq);
-                entry.Sealed = 1;
-                if (seq > _lastSealedSeq)
-                {
-                    _lastSealedSeq = seq;
-                    _lastSealedOffset = entry.Offset;
-                }
-
-                if (entry.PendingTrades == 0)
-                {
-                    entry.Completed = 1;
-                    Complete();
-                }
-            }
+            var chunks = Volatile.Read(ref _chunks);
+            return ref chunks[(int)(seq >> ChunkBits) & (chunks.Length - 1)]![(int)seq & (ChunkSize - 1)];
         }
 
-        private void Complete()
+        public void MarkTradeDelivered(long seq, bool isError) => MarkTradesDelivered([seq], isError);
+
+        /// <summary>Reports several trades of this window that had the same outcome.</summary>
+        public void MarkTradesDelivered(ReadOnlySpan<long> seqs, bool isError)
         {
-            var mask = _ring.Length - 1;
-            while (_head != _tail)
+            // The entry of a failed trade stays incomplete. It blocks its partition for good, so no
+            // offset is ever committed past a trade that was lost.
+            if (isError)
+                owner.ReportPermanentFailure();
+            else
+                foreach (var seq in seqs)
+                    Interlocked.Decrement(ref Entry(seq).Pending);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Seal(long seq, int trades)
+        {
+            ref var entry = ref Entry(seq);
+
+            // Only the matching thread uses these two, and only with a single shard.
+            if (seq > _lastSealedSeq)
             {
-                ref var head = ref _ring[(int)(_head & mask)];
-                if (head.Completed == 0) break;
+                _lastSealedSeq = seq;
+                _lastSealedOffset = entry.Offset;
+            }
 
-                if (head.Faulted != 0)
-                {
-                    // Keep the faulted slot as head: it blocks its partition permanently
-                    // (crash/alert instead of committing past a failed delivery).
-                    owner.ReportPermanentFailure();
-                    break;
-                }
+            // Last, because the entry can be reused as soon as it is complete.
+            Interlocked.Add(ref entry.Pending, trades - TicketEntry.Unsealed);
+        }
 
-                _head++;
-                Volatile.Write(ref _contiguousOffset, head.Offset);
+        /// <summary>Moves the watermark over all completed orders. Needs the lock.</summary>
+        private void Advance()
+        {
+            var tail = Volatile.Read(ref _tail);
+            while (_head < tail)
+            {
+                ref var entry = ref Entry(_head);
+                if (Volatile.Read(ref entry.Pending) != 0) break;
+
+                _contiguousOffset = entry.Offset;
+                if ((++_head & (ChunkSize - 1)) != 0) continue;
+
+                ref var finished = ref _chunks[(int)((_head - 1) >> ChunkBits) & (_chunks.Length - 1)];
+                _freeChunks.Push(finished!);
+                finished = null;
             }
         }
 
+        /// <summary>Called by the matching thread.</summary>
         public bool TryCaptureBarrier(out long seq, out long offset)
         {
-            lock (_lock)
-            {
-                // A restored partition with no new messages keeps its restored offset.
-                seq = _lastSealedSeq;
-                offset = seq >= 0 ? _lastSealedOffset : _snapshotCap;
-                return seq >= 0 || offset >= 0;
-            }
+            // A restored partition with no new messages keeps its restored offset.
+            seq = _lastSealedSeq;
+            offset = seq >= 0 ? _lastSealedOffset : Volatile.Read(ref _snapshotCap);
+            return seq >= 0 || offset >= 0;
         }
 
         public bool IsDeliveredThrough(long seq)
         {
             lock (_lock)
+            {
+                Advance();
                 return _head > seq;
+            }
         }
 
         public void SetSnapshotCap(long offset)
         {
-            lock (_lock)
-                _snapshotCap = offset;
+            Volatile.Write(ref _snapshotCap, offset);
         }
 
         public long? GetNextOffsetToStore(bool enforceSnapshotCap)
         {
             lock (_lock)
             {
+                Advance();
                 if (_contiguousOffset < 0) return null;
 
                 var safeOffset = enforceSnapshotCap
-                    ? Math.Min(_contiguousOffset, _snapshotCap)
+                    ? Math.Min(_contiguousOffset, Volatile.Read(ref _snapshotCap))
                     : _contiguousOffset;
                 if (safeOffset < 0) return null;
 
@@ -245,6 +258,7 @@ public sealed class DeliveryWatermarkTracker
 
     private readonly ConcurrentDictionary<TopicPartition, PartitionWindow> _windows = new();
     private readonly PartitionWindow _directWindow;
+    private readonly Lock _createLock = new();
     private int _hasPermanentFailure;
 
     public DeliveryWatermarkTracker() => _directWindow = new PartitionWindow(this, -1);
@@ -255,9 +269,13 @@ public sealed class DeliveryWatermarkTracker
     ///     thread.
     /// </summary>
     public OrderAckTicket CreateTicket(TopicPartitionOffset? offset)
-        => offset is null
-            ? _directWindow.Enqueue(-1)
-            : WindowFor(offset.TopicPartition).Enqueue(offset.Offset.Value);
+    {
+        var window = offset is null ? _directWindow : WindowFor(offset.TopicPartition);
+
+        // With several shards more than one matching thread gets here.
+        lock (_createLock)
+            return window.Enqueue(offset?.Offset.Value ?? -1);
+    }
 
     /// <summary>The consumer keeps this per partition instead of looking it up for every order.</summary>
     internal PartitionWindow WindowFor(TopicPartition partition)
@@ -308,8 +326,8 @@ public sealed class DeliveryWatermarkTracker
         {
             var result = new Dictionary<TopicPartition, long>();
             foreach (var (partition, window) in _windows)
-                if (window.HasContiguousOffset)
-                    result[partition] = window.ContiguousOffset;
+                if (window.ContiguousOffset is >= 0 and var offset)
+                    result[partition] = offset;
             return result;
         }
     }

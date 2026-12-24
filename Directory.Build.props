@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- The .NET 11 runtime suspends and resumes async methods itself, without compiler-generated
+         state machines. -->
+    <Features>$(Features);runtime-async=on</Features>
+  </PropertyGroup>
+</Project>
