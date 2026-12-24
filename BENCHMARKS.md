@@ -1,12 +1,85 @@
 # 📊 FalconFX Performance Benchmark Report
 
-> **Environment:** Intel Core i7-12700H (14C/20T, 31.8 GB) | Windows 11 Pro (build 26300) | .NET SDK 11.0.100, runtime 11.0.0 | Docker Engine 29.9.3  
-> **Runner:** BenchmarkDotNet 0.16.0-preview.2, in-process Aspire 17 end-to-end harness (`Aspire.Hosting.Testing`), `Stopwatch` harnesses  
-> **Measured:** 2026-11-29, Release
+The [current results](#current-results-2026-12-24) come from a cloud container. Everything from [Laptop results](#laptop-results-2026-11-29) on was measured earlier on a much faster machine and older code. The two cannot be compared with each other.
 
-## Kafka to Kafka, before and after the log-based engine (2026-12-24)
+## Current results (2026-12-24)
 
-Different machine from the rest of this file: a 4-vCPU cloud container (Intel Xeon, 2.60 GHz, Linux, .NET 11.0.1) that also runs the single Kafka broker. **Before** is commit `7cb36a1`. The `orders` topic holds 2,000,000 EURUSD orders at three prices, which produce 888,389 trades. Timing starts after the first 10% and ends when the last order is processed. The versions alternated. The harness is a throwaway project and not part of the repository.
+> **Environment:** cloud container, 4 vCPUs of an Intel Xeon at 2.10 GHz, 16 GB, Ubuntu 24.04 | .NET SDK 11.0.101, runtime 11.0.1  
+> **Shared by everything:** the broker, the database and the load generator run in the same container.  
+> One benchmark at a time, Release, medians with (min–max).
+
+### Kafka to Kafka
+
+2,000,000 EURUSD orders at three prices are read from Kafka and matched, and 888,389 trades are written back. Timing starts after the first 10% and ends when the last order is processed. **Before** is commit `8101048`. Five runs per version, alternating. The harness is a throwaway project and not part of the repository.
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Orders / sec | 471,597 (447,905–480,420) | **1,022,655** (914,341–1,068,187) |
+| Allocated bytes / order | 178 | 0.3 |
+| Gen0 collections | 20 (17–55) | 0 (0–1) |
+| Total GC pause | 83 ms (59–90) | 0 ms (0–6) |
+| CPU time / order | 4.75 µs | 2.13 µs |
+
+With snapshots enabled, the new version reaches 1,126,215 orders/s (930,468–1,146,668, three runs) and allocates 7.7 bytes per order.
+
+What made the difference:
+
+* Trades are encoded into reused memory and passed to librdkafka in batches. The managed client created about 400 bytes of objects per trade and called into the library for each one.
+* Orders are taken from librdkafka in batches of up to 256.
+* Queue entries became smaller, and delivery confirmations are counted without locks.
+* Runtime-async is enabled for all projects. Its effect was not measured separately.
+
+### End to end (`--e2e`)
+
+50,000 orders (25,000 trades) through Kafka, engine, Kafka, TradeProcessor and PostgreSQL. Five runs, all trades persisted.
+
+| Metric | Median (range) |
+| :--- | ---: |
+| Orders / sec | **52,992** (45,866–56,255) |
+| Total time | 0.94 s (0.89–1.09) |
+| Trade → DB p50 | 349 ms (238–425) |
+| Trade → DB p95 | 447 ms (333–487) |
+| Trade → DB p99 | 466 ms (337–494) |
+
+There is no "before" column, because commit `8101048` did not finish this benchmark here: in each of four runs it had persisted about 12,000 of 25,000 trades after 45 seconds. Two defects were behind this, and both are fixed:
+
+* **Trace headers piled up.** Messages without a trace shared one empty header list. The tracing wrapper that Aspire puts around the producer adds its header to the list it is given, so the list grew by one entry per trade and was sent with every trade. The engine reached 10 GB of memory. This benchmark traces every message; with the 1% sampling used in production the list would grow more slowly.
+* **The first large batch waited for the compiler.** When the loop that writes rows became hot, the JIT compiled the whole surrounding async method on the spot. That took 2.6 s before and 7.1 s with runtime-async. The loops are now small separate methods.
+
+### In memory
+
+| Level | What is measured | Result | Runs |
+| :--- | :--- | ---: | ---: |
+| **0. Tick-to-trade** (`--hft`) | Risk check + match, 1,000,000 resting orders | 3.54 M orders/s (3.48–3.57) | 5 |
+| | p50 / p90 / p99 of 1,000-order batch averages | 252 / 391 / 446 ns | 5 |
+| | Risk check alone, mean | 12.7 ns (12.3–12.9) | 5 |
+| **Engine thread** | Alternating orders at one price | 1.80 M orders/s (1.67–1.96) | 9 |
+| | Random sides, three prices | 1.67 M orders/s (1.55–1.88) | 9 |
+| **2. Internal pipeline** (`--real`) | Protobuf decode + queue + engine thread, 500,000 orders | 784,000 orders/s (773,000–832,000) | 5 |
+
+The order book itself did not change in this round, and the matching thread alone is as fast as before within the noise. No core is pinned on Linux in the tick-to-trade benchmark.
+
+### BenchmarkDotNet
+
+| Benchmark | Mean | Allocated |
+| :--- | ---: | ---: |
+| `MatchingBenchmark.MatchOrders`, per order | 35.1 ns | 0 |
+| `OrderBook` full match, 10,000 orders | 568 µs | 88 B |
+| `OrderBook` full match, 100,000 orders | 9,191 µs | 88 B |
+| `OrderPool` rent and return, 100,000 | 249 µs | 0 |
+| Heap allocation baseline, 100,000 | 3,368 µs | 4.0 MB |
+| `XorShift64.Next` | 2.24 ns | 0 |
+| `Random.Shared.Next` | 3.37 ns | 0 |
+| Gateway span parsing | 25.9 ns | 0 |
+| `string.Split` baseline | 56.2 ns | 112 B |
+
+`MatchOrders` now uses a book sized for its 1,000 orders. It clears the book in every round, and since the book also remembers finished orders, clearing one sized for 100,000 took ten times longer than the matching (380 ns per order in total).
+
+---
+
+## Previous step: Kafka to Kafka, before and after the log-based engine (2026-12-24)
+
+Measured in an earlier cloud container (4 vCPUs, Intel Xeon, 2.60 GHz, Linux, .NET 11.0.1) that also ran the single Kafka broker. **Before** is commit `7cb36a1`. The `orders` topic holds 2,000,000 EURUSD orders at three prices, which produce 888,389 trades. Timing starts after the first 10% and ends when the last order is processed. The versions alternated. The harness is a throwaway project and not part of the repository.
 
 | Metric | Before | After |
 | :--- | ---: | ---: |
@@ -17,8 +90,8 @@ Different machine from the rest of this file: a 4-vCPU cloud container (Intel Xe
 | CPU time / order | 7.1 µs | 4.9 µs |
 
 * **Before**, the consumer's read-ahead defaults were the limit: the same client without any engine also read 167,000 messages/s, and 936,000 with larger buffers.
-* **Now** the matching thread is the limit. It also serializes trades and hands them to the Kafka client.
-* The remaining allocation is the Kafka client's delivery report for each trade.
+* **After it**, the matching thread was the limit. It also serialized trades and handed them to the Kafka client.
+* The remaining allocation was the Kafka client's delivery report for each trade.
 
 Matching thread alone, fed from memory with 1,500,000 orders per round and a stub producer, two processes of four rounds each: 0 bytes per order in both versions after warm-up. The machine was too noisy for a precise ratio: random prices gave 0.53–1.17 M/s before and 0.93–1.53 M/s after.
 
@@ -26,7 +99,13 @@ Matching thread alone, fed from memory with 1,500,000 orders per round and a stu
 
 ---
 
-## How these numbers were taken
+## Laptop results (2026-11-29)
+
+> **Environment:** Intel Core i7-12700H (14C/20T, 31.8 GB) | Windows 11 Pro (build 26300) | .NET SDK 11.0.100, runtime 11.0.0 | Docker Engine 29.9.3  
+> **Runner:** BenchmarkDotNet 0.16.0-preview.2, in-process Aspire 17 end-to-end harness (`Aspire.Hosting.Testing`), `Stopwatch` harnesses  
+> **Measured:** 2026-11-29, Release
+
+### How these numbers were taken
 
 * One benchmark process at a time, on a laptop on AC power with the Windows "Balanced" plan. The machine was idle when the run started.
 * .NET 11 was compared with .NET 10 on the same machine. The two versions alternated run by run, except BenchmarkDotNet, which ran all of .NET 11 and then all of .NET 10.

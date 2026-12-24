@@ -216,18 +216,16 @@ public class EngineRestartTests : IAsyncLifetime
 
     private sealed class RunningEngine : IAsyncDisposable
     {
-        private readonly IProducer<long, TradeExecuted> _producer;
+        private readonly KafkaTradePublisher _trades;
         private readonly IConsumer<Ignore, OrderMessage> _consumer;
         private readonly IProducer<long, SubmitOrderRequest> _orders;
         private readonly KafkaWorker _worker;
 
         private RunningEngine(string bootstrap, string snapshotDirectory, MissingSnapshotPolicy missingSnapshot)
         {
-            _producer = new ProducerBuilder<long, TradeExecuted>(
-                    new ProducerConfig { BootstrapServers = bootstrap, Acks = Acks.All, EnableIdempotence = true })
-                .SetKeySerializer(ReusingInt64Serializer.Instance)
-                .SetValueSerializer(ReusingProtobufSerializer<TradeExecuted>.Instance)
-                .Build();
+            _trades = new KafkaTradePublisher(
+                new ProducerConfig { BootstrapServers = bootstrap, Acks = Acks.All, EnableIdempotence = true },
+                NullLogger<KafkaTradePublisher>.Instance);
             _consumer = new ConsumerBuilder<Ignore, OrderMessage>(new ConsumerConfig
             {
                 BootstrapServers = bootstrap,
@@ -242,7 +240,7 @@ public class EngineRestartTests : IAsyncLifetime
                 .SetValueSerializer(ReusingProtobufSerializer<SubmitOrderRequest>.Instance)
                 .Build();
 
-            Engine = new EngineWorker(NullLogger<EngineWorker>.Instance, _producer, options: new EngineOptions
+            Engine = new EngineWorker(NullLogger<EngineWorker>.Instance, _trades, options: new EngineOptions
             {
                 SnapshotDirectory = snapshotDirectory,
                 RequireSnapshotVerification = true,
@@ -251,7 +249,9 @@ public class EngineRestartTests : IAsyncLifetime
             });
 
             OrderLog = new KafkaOrderLog(Engine, _orders, NullLogger<KafkaOrderLog>.Instance);
-            NativeReads = new OrderLogReader(_consumer, new SymbolCache(), readHeaders: false).IsNative;
+            using (var reader = new KafkaLogReader<OrderMessage>(
+                       _consumer, new OrderMessageDeserializer(new SymbolCache()), readHeaders: false))
+                NativeReads = reader.IsNative;
 
             var configuration = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:kafka"] = bootstrap })
@@ -293,7 +293,7 @@ public class EngineRestartTests : IAsyncLifetime
             _worker.Dispose();
             Engine.Dispose();
             _consumer.Dispose();
-            _producer.Dispose();
+            _trades.Dispose();
             _orders.Dispose();
         }
     }}

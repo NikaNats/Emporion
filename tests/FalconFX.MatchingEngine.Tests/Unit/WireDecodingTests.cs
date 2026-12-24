@@ -140,4 +140,34 @@ public class WireDecodingTests
         var overflow = () => TradeIdentity.Create(0, TradeIdentity.MaxOffset + 1, 0);
         overflow.Should().Throw<InvalidOperationException>();
     }
+
+    [Fact]
+    public void EncodedTrade_ShouldBeIdenticalToTheOfficialBytes()
+    {
+        var random = new Random(7);
+        for (var i = 0; i < 20_000; i++)
+        {
+            var expected = RandomTrade(random);
+            var bytes = expected.ToByteArray();
+            var symbol = System.Text.Encoding.UTF8.GetBytes(expected.Symbol);
+            var buffer = new byte[TradeMessage.MaxEncodedSize(symbol.Length)];
+
+            var length = TradeMessage.Decode(bytes, Symbols).Encode(buffer, symbol);
+
+            Assert.True(buffer.AsSpan(0, length).SequenceEqual(bytes), expected.ToString());
+        }
+    }
+
+    [Fact]
+    public void LargestTrade_ShouldFitIntoTheAnnouncedSize()
+    {
+        var symbol = new byte[64];
+        var trade = new TradeMessage
+        {
+            Id = -1, LogId = -1, MakerOrderId = -1, TakerOrderId = -1, MakerAccountId = -1, TakerAccountId = -1,
+            Price = -1, Quantity = -1, Timestamp = -1, Symbol = ""
+        };
+
+        trade.Encode(new byte[TradeMessage.MaxEncodedSize(symbol.Length)], symbol).Should().BePositive();
+    }
 }

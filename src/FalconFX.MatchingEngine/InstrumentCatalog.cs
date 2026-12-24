@@ -23,7 +23,8 @@ internal static class InstrumentCatalog
         new("BTCUSD", 50_000, 150_000, 1_000, 200_000_000, 5_000)
     ];
 
-    private static readonly HashSet<string> Symbols = new(All.Select(i => i.Symbol), StringComparer.Ordinal);
+    private static readonly HashSet<string> Symbols =
+        [with(StringComparer.Ordinal), .. All.Select(i => i.Symbol)];
 
     public static bool Contains(string symbol) => Symbols.Contains(symbol);
 }

@@ -19,7 +19,9 @@ public class MatchingBenchmark
     [GlobalSetup]
     public void Setup()
     {
-        _book = new OrderBook(100_000);
+        // Sized for the orders of one round. Clear wipes the whole index, and with a book for 100,000
+        // orders that took far longer than matching 1,000 of them.
+        _book = new OrderBook(OrderCount, completedOrderWindow: OrderCount);
         _orders = new Order[OrderCount];
 
         var random = new Random(42); // fixed seed for deterministic results

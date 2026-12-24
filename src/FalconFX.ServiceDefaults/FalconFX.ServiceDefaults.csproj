@@ -30,7 +30,10 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<InternalsVisibleTo Include="FalconFX.MatchingEngine" />
+		<InternalsVisibleTo Include="FalconFX.TradeProcessor" />
 		<InternalsVisibleTo Include="FalconFX.MatchingEngine.Tests" />
+		<InternalsVisibleTo Include="FalconFX.IntegrationTests" />
 	</ItemGroup>
 
 </Project>

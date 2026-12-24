@@ -185,12 +185,10 @@ public class InfrastructureChaosTests : IAsyncLifetime
         var record = new TradeBatchRow(
             1, 1, 2, 10050, 10, "EURUSD", DateTime.UtcNow.Ticks);
 
-        var consumeResult = new TopicPartitionOffset("trades", 0, 1);
-
         await _postgresContainer.PauseAsync(cancellationToken);
 
         // No reflection: feed the real batch pipeline through its test seam.
-        await worker.EnqueueWorkItemForTest(new TradeWorkItem(record, consumeResult));
+        await worker.EnqueueWorkItemForTest(new TradeWorkItem(record, 0, 1));
 
         // Deterministic proof the worker actually hit a transient failure and entered
         // retry backoff before the database is brought back online.
@@ -208,10 +206,10 @@ public class InfrastructureChaosTests : IAsyncLifetime
 
         // The table was created by an older version, so this also covers the schema upgrade: a repeat
         // of the same trade is dropped, the same ID in another order log is a different trade.
-        await worker.EnqueueWorkItemForTest(new TradeWorkItem(record, new TopicPartitionOffset("trades", 0, 2)));
+        await worker.EnqueueWorkItemForTest(new TradeWorkItem(record, 0, 2));
         await worker.EnqueueWorkItemForTest(new TradeWorkItem(
             record with { LogId = 5, MakerAccountId = 7, TakerAccountId = 8 },
-            new TopicPartitionOffset("trades", 0, 3)));
+            0, 3));
         await WaitUntilAsync(async () =>
         {
             using var scope = serviceProvider.CreateScope();

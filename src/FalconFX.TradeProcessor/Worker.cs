@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using Confluent.Kafka;
 using FalconFX.Protos;
@@ -16,10 +18,11 @@ namespace FalconFX.TradeProcessor;
 
 public readonly record struct TradeWorkItem(
     TradeBatchRow? Record,
-    TopicPartitionOffset Offset,
+    int Partition,
+    long Offset,
     ActivityContext TraceContext = default)
 {
-    public static TradeWorkItem Skip(TopicPartitionOffset offset) => new(null, offset);
+    public static TradeWorkItem Skip(int partition, long offset) => new(null, partition, offset);
 }
 
 public sealed class Worker : BackgroundService
@@ -27,6 +30,10 @@ public sealed class Worker : BackgroundService
     private const int BatchSize = 10_000;
     private const string Topic = "trades";
     private const int OffsetDrainIntervalMessages = 1_000;
+
+    /// <summary>The clock is only read once per this many messages.</summary>
+    private const int DrainClockCheckMask = 63;
+
     private static readonly TimeSpan OffsetDrainIntervalTime = TimeSpan.FromMilliseconds(100);
 
     private static readonly Meter Meter = new("FalconFX.TradeProcessor");
@@ -42,16 +49,16 @@ public sealed class Worker : BackgroundService
     private readonly IConsumer<Ignore, TradeMessage> _consumer;
 
     // O(partitions) watermark instead of an unbounded per-message queue.
-    private readonly ConcurrentDictionary<TopicPartition, long> _committedOffsets = new();
+    private readonly ConcurrentDictionary<int, long> _committedOffsets = new();
 
     // Last value handed to the client (owned by the consume loop, then by shutdown).
-    private readonly Dictionary<TopicPartition, long> _storedOffsets = [];
+    private readonly Dictionary<int, long> _storedOffsets = [];
     private readonly ILogger<Worker> _logger;
     private readonly IConnectionMultiplexer _redis;
     private readonly Channel<(string Symbol, long Price)> _redisChannel;
 
     // Newest price per symbol of the batch being published (owned by the DB writer loop).
-    private readonly Dictionary<string, long> _latestPrices = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _latestPrices = [with(StringComparer.Ordinal)];
     private readonly IServiceProvider _serviceProvider;
     private readonly Channel<TradeWorkItem> _tradeChannel;
 
@@ -214,13 +221,17 @@ public sealed class Worker : BackgroundService
 
     private async Task ConsumeKafkaLoopAsync(CancellationToken token)
     {
+        using var reader = new KafkaLogReader<TradeMessage>(
+            _consumer, new TradeMessageDeserializer(new SymbolCache()), KafkaTracing.IsEnabled(_config));
+        if (!reader.IsNative) _logger.LogManagedConsume();
+
         var sinceLastDrain = 0;
         var drainClock = Stopwatch.StartNew();
 
         void DrainIfDue(bool force)
         {
             if (!force && ++sinceLastDrain < OffsetDrainIntervalMessages &&
-                drainClock.Elapsed < OffsetDrainIntervalTime)
+                ((sinceLastDrain & DrainClockCheckMask) != 0 || drainClock.Elapsed < OffsetDrainIntervalTime))
                 return;
 
             DrainAndStoreOffsets();
@@ -236,21 +247,21 @@ public sealed class Worker : BackgroundService
 
                 try
                 {
-                    var result = _consumer.Consume(TimeSpan.FromMilliseconds(10));
+                    var found = reader.TryRead(10, out var logged);
 
-                    while (result?.Message is not null && !token.IsCancellationRequested)
+                    while (found && !token.IsCancellationRequested)
                     {
                         // Redis publication happens only after the PostgreSQL commit (see
                         // PersistBatchWithRetryAsync) so clients never see phantom tickers.
-                        var workItem = ToWorkItem(result);
+                        var workItem = ToWorkItem(in logged);
                         if (!_tradeChannel.Writer.TryWrite(workItem))
                             await _tradeChannel.Writer.WriteAsync(workItem, token).ConfigureAwait(false);
 
-                        result = _consumer.Consume(TimeSpan.Zero);
+                        found = reader.TryRead(0, out logged);
                         DrainIfDue(force: false);
                     }
                 }
-                catch (ConsumeException ex)
+                catch (KafkaException ex)
                 {
                     if (ex.Error.IsFatal) throw;
 
@@ -264,22 +275,23 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    private TradeWorkItem ToWorkItem(ConsumeResult<Ignore, TradeMessage> result)
+    private TradeWorkItem ToWorkItem(in LoggedMessage<TradeMessage> logged)
     {
-        var trade = result.Message.Value;
+        ref readonly var trade = ref logged.Value;
         if (trade.IsMalformed)
         {
-            _logger.LogKafkaConsumeWarning($"Discarding unparsable trade at {result.TopicPartitionOffset}");
+            _logger.LogKafkaConsumeWarning($"Discarding unparsable trade at {Topic} [{logged.Partition}] @{logged.Offset}");
 
             // The skip travels through the batch channel so its offset is released only after
             // every earlier trade has been committed.
-            return TradeWorkItem.Skip(result.TopicPartitionOffset);
+            return TradeWorkItem.Skip(logged.Partition, logged.Offset);
         }
 
         return new TradeWorkItem(
             TradeBatchRow.FromMessage(in trade),
-            result.TopicPartitionOffset,
-            KafkaTracing.Extract(result.Message.Headers));
+            logged.Partition,
+            logged.Offset,
+            KafkaTracing.Extract(logged.Headers));
     }
 
     private void DrainAndStoreOffsets()
@@ -291,7 +303,7 @@ public sealed class Worker : BackgroundService
             try
             {
                 // StoreOffset expects the next offset to read (offset + 1)
-                _consumer.StoreOffset(new TopicPartitionOffset(partition, offset + 1));
+                _consumer.StoreOffset(new TopicPartitionOffset(Topic, partition, offset + 1));
                 _storedOffsets[partition] = offset;
             }
             catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_State)
@@ -300,7 +312,7 @@ public sealed class Worker : BackgroundService
                 // the batch that was in flight here, and the unique index drops those trades.
                 _committedOffsets.TryRemove(KeyValuePair.Create(partition, offset));
                 _storedOffsets.Remove(partition);
-                _logger.LogPartitionReleased(partition);
+                _logger.LogPartitionReleased(Topic, partition);
             }
             catch (Exception ex)
             {
@@ -314,7 +326,7 @@ public sealed class Worker : BackgroundService
         CancellationTokenSource faultCts)
     {
         var batch = new List<TradeWorkItem>(BatchSize);
-        var partitionOffsets = new Dictionary<TopicPartition, Offset>();
+        var partitionOffsets = new Dictionary<int, long>();
         var dataSource = _serviceProvider.GetRequiredService<NpgsqlDataSource>();
 
         try
@@ -322,24 +334,20 @@ public sealed class Worker : BackgroundService
             // Drain until the channel is completed so in-flight items are flushed on graceful shutdown.
             while (await _tradeChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false))
             {
+                var hasRecords = false;
                 while (batch.Count < BatchSize && _tradeChannel.Reader.TryRead(out var item))
+                {
                     batch.Add(item);
+                    hasRecords |= item.Record is not null;
+                }
 
                 if (batch.Count == 0) continue;
-
-                var hasRecords = false;
-                foreach (var item in batch)
-                    if (item.Record is not null)
-                    {
-                        hasRecords = true;
-                        break;
-                    }
 
                 if (!hasRecords)
                 {
                     // Poison-pill-only batch: nothing to persist, release offsets in order.
                     foreach (var item in batch)
-                        MarkOffsetCommitted(item.Offset);
+                        MarkOffsetCommitted(item.Partition, item.Offset);
                     batch.Clear();
                     continue;
                 }
@@ -384,18 +392,17 @@ public sealed class Worker : BackgroundService
     internal ValueTask EnqueueWorkItemForTest(TradeWorkItem item)
         => _tradeChannel.Writer.WriteAsync(item);
 
-    private void MarkOffsetCommitted(TopicPartitionOffset offset)
-    {
-        _committedOffsets.AddOrUpdate(
-            offset.TopicPartition,
-            offset.Offset.Value,
-            (_, existing) => Math.Max(existing, offset.Offset.Value));
-    }
+    private void MarkOffsetCommitted(int partition, long offset)
+        => _committedOffsets.AddOrUpdate(
+            partition,
+            static (_, added) => added,
+            static (_, existing, added) => Math.Max(existing, added),
+            offset);
 
     private async Task PersistBatchWithRetryAsync(
         NpgsqlDataSource dataSource,
         List<TradeWorkItem> batch,
-        Dictionary<TopicPartition, Offset> partitionOffsets,
+        Dictionary<int, long> partitionOffsets,
         CancellationToken ct)
     {
         var retryDelay = TimeSpan.FromSeconds(1);
@@ -404,17 +411,8 @@ public sealed class Worker : BackgroundService
         for (var attempt = 1;; attempt++)
             try
             {
-                // Link sampled producer traces into the batch span (bounded to avoid hot-path
-                // allocation/CPU spikes). No listeners => StartActivity returns null.
-                List<ActivityLink>? links = null;
-                foreach (var item in batch)
-                    if (item.TraceContext != default)
-                    {
-                        links ??= new List<ActivityLink>(16);
-                        if (links.Count < 16)
-                            links.Add(new ActivityLink(item.TraceContext));
-                    }
-
+                // No listeners => StartActivity returns null.
+                var links = CollectTraceLinks(batch);
                 using var batchActivity = links is not null
                     ? ActivitySource.StartActivity(
                         "TradeProcessor.PersistBatch", ActivityKind.Consumer, default(ActivityContext), links: links)
@@ -424,7 +422,7 @@ public sealed class Worker : BackgroundService
 
                 await using var conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
                 await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
-                var recordCount = 0;
+                int recordCount;
                 int insertedCount;
 
                 // Staging table enables idempotent deduplication while preserving binary COPY speed.
@@ -451,34 +449,7 @@ public sealed class Worker : BackgroundService
                                                                             FROM STDIN (FORMAT BINARY)
                                                                             """, ct).ConfigureAwait(false))
                 {
-                    foreach (var item in batch)
-                    {
-                        if (item.Record is not { } r)
-                        {
-                            // Poison-pill marker: share this transaction's commit boundary so
-                            // its offset is released together with the records before it.
-                            partitionOffsets[item.Offset.TopicPartition] = item.Offset.Offset;
-                            continue;
-                        }
-
-                        recordCount++;
-                        // Synchronous writes target Npgsql's internal binary buffer; only the
-                        // final flush is async. This removes ~80k state machines per batch.
-                        writer.StartRow();
-                        writer.Write(r.LogId, NpgsqlDbType.Bigint);
-                        writer.Write(r.TradeId, NpgsqlDbType.Bigint);
-                        writer.Write(r.MakerOrderId, NpgsqlDbType.Bigint);
-                        writer.Write(r.TakerOrderId, NpgsqlDbType.Bigint);
-                        writer.Write(r.MakerAccountId, NpgsqlDbType.Bigint);
-                        writer.Write(r.TakerAccountId, NpgsqlDbType.Bigint);
-                        writer.Write(r.Price, NpgsqlDbType.Bigint);
-                        writer.Write(r.Quantity, NpgsqlDbType.Bigint);
-                        writer.Write(r.Symbol, NpgsqlDbType.Text);
-                        writer.Write(r.Timestamp, NpgsqlDbType.Bigint);
-
-                        partitionOffsets[item.Offset.TopicPartition] = item.Offset.Offset;
-                    }
-
+                    recordCount = WriteRows(writer, batch, partitionOffsets);
                     await writer.CompleteAsync(ct).ConfigureAwait(false);
                 }
 
@@ -501,17 +472,15 @@ public sealed class Worker : BackgroundService
                 // A batch that is a pure repeat (the engine replays after a crash) holds old prices.
                 _latestPrices.Clear();
                 if (insertedCount > 0)
-                    foreach (var item in batch)
-                        if (item.Record is { } committed)
-                            _latestPrices[committed.Symbol] = committed.Price;
+                    CollectLatestPrices(batch, _latestPrices);
 
                 foreach (var (symbol, price) in _latestPrices)
                     _redisChannel.Writer.TryWrite((symbol, price));
 
                 // Offsets are only released after the transaction committed: a crash before
                 // this point replays the batch, and ON CONFLICT makes that replay harmless.
-                foreach (var (tp, offset) in partitionOffsets)
-                    MarkOffsetCommitted(new TopicPartitionOffset(tp, offset));
+                foreach (var (partition, offset) in partitionOffsets)
+                    MarkOffsetCommitted(partition, offset);
 
                 TradesPersisted.Add(insertedCount);
                 _logger.LogBatchSaved(insertedCount, recordCount - insertedCount, sw.ElapsedMilliseconds);
@@ -534,6 +503,72 @@ public sealed class Worker : BackgroundService
                 await Task.Delay(retryDelay, ct).ConfigureAwait(false);
                 retryDelay *= 2;
             }
+    }
+
+    // The loops over a batch are kept out of the async method above on purpose. It is large, and when a
+    // loop inside it became hot the JIT compiled all of it on the spot, which held up the first
+    // big batch for seven seconds. These small methods are compiled in the background.
+
+    /// <summary>Links sampled producer traces to the batch span; bounded, since a batch can hold thousands.</summary>
+    private static List<ActivityLink>? CollectTraceLinks(List<TradeWorkItem> batch)
+    {
+        const int maxLinks = 16;
+        List<ActivityLink>? links = null;
+        foreach (ref readonly var item in CollectionsMarshal.AsSpan(batch))
+        {
+            if (item.TraceContext == default) continue;
+
+            (links ??= [with(maxLinks)]).Add(new ActivityLink(item.TraceContext));
+            if (links.Count == maxLinks) break;
+        }
+
+        return links;
+    }
+
+    /// <summary>Copies the trades of a batch to the import and returns how many there were.</summary>
+    private static int WriteRows(
+        NpgsqlBinaryImporter writer, List<TradeWorkItem> batch, Dictionary<int, long> partitionOffsets)
+    {
+        var recordCount = 0;
+        foreach (ref readonly var item in CollectionsMarshal.AsSpan(batch))
+        {
+            // A poison-pill marker has no record. It shares this transaction's commit boundary so
+            // its offset is released together with the records before it.
+            if (item.Record is { } record)
+            {
+                WriteRow(writer, in record);
+                recordCount++;
+            }
+
+            partitionOffsets[item.Partition] = item.Offset;
+        }
+
+        return recordCount;
+    }
+
+    // Synchronous writes target Npgsql's internal binary buffer; only the final flush is
+    // async. This removes ~80k state machines per batch.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void WriteRow(NpgsqlBinaryImporter writer, in TradeBatchRow row)
+    {
+        writer.StartRow();
+        writer.Write(row.LogId, NpgsqlDbType.Bigint);
+        writer.Write(row.TradeId, NpgsqlDbType.Bigint);
+        writer.Write(row.MakerOrderId, NpgsqlDbType.Bigint);
+        writer.Write(row.TakerOrderId, NpgsqlDbType.Bigint);
+        writer.Write(row.MakerAccountId, NpgsqlDbType.Bigint);
+        writer.Write(row.TakerAccountId, NpgsqlDbType.Bigint);
+        writer.Write(row.Price, NpgsqlDbType.Bigint);
+        writer.Write(row.Quantity, NpgsqlDbType.Bigint);
+        writer.Write(row.Symbol, NpgsqlDbType.Text);
+        writer.Write(row.Timestamp, NpgsqlDbType.Bigint);
+    }
+
+    private static void CollectLatestPrices(List<TradeWorkItem> batch, Dictionary<string, long> latestPrices)
+    {
+        foreach (ref readonly var item in CollectionsMarshal.AsSpan(batch))
+            if (item.Record is { } record)
+                latestPrices[record.Symbol] = record.Price;
     }
 
     private async Task RedisPublisherLoopAsync()
@@ -617,6 +652,10 @@ internal static partial class TradeProcessorLogExtensions
     public static partial void LogBatchSaved(this ILogger logger, int count, int repeats, long time);
 
     [LoggerMessage(EventId = 306, Level = LogLevel.Information,
-        Message = "{Partition} is now processed by another instance")]
-    public static partial void LogPartitionReleased(this ILogger logger, TopicPartition partition);
+        Message = "{Topic} [{Partition}] is now processed by another instance")]
+    public static partial void LogPartitionReleased(this ILogger logger, string topic, int partition);
+
+    [LoggerMessage(EventId = 307, Level = LogLevel.Warning,
+        Message = "The Kafka client's native handle was not found; trades are read through its public API, which allocates per trade.")]
+    public static partial void LogManagedConsume(this ILogger logger);
 }

@@ -6,7 +6,7 @@ using FalconFX.MatchingEngine.Models;
 namespace FalconFX.MatchingEngine;
 
 /// <summary>
-///     Bounded, lock-free queue from any number of producers to one matching thread. Envelopes are
+///     Bounded, lock-free queue from any number of producers to one matching thread. Orders are
 ///     written into and processed from a pre-allocated ring, so passing an order between threads
 ///     neither allocates nor takes a lock. A slot belongs to the producers while its sequence equals
 ///     the write position, and to the consumer while it is one higher.
@@ -16,7 +16,7 @@ internal sealed class OrderQueue : IDisposable
     private struct Slot
     {
         public long Sequence;
-        public OrderEnvelope Envelope;
+        public QueuedOrder Order;
     }
 
     /// <summary>Keeps the producer and consumer positions on different cache lines.</summary>
@@ -64,7 +64,7 @@ internal sealed class OrderQueue : IDisposable
         => ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_slots), (int)position & _mask);
 
     /// <summary>Returns false when the queue is full or completed.</summary>
-    public bool TryEnqueue(in OrderEnvelope envelope)
+    public bool TryEnqueue(in QueuedOrder order)
     {
         while (true)
         {
@@ -78,7 +78,7 @@ internal sealed class OrderQueue : IDisposable
                 Interlocked.CompareExchange(ref _positions.Write, position + 1, position) != position)
                 continue; // another producer took this position
 
-            slot.Envelope = envelope;
+            Store(ref slot.Order, in order);
             Volatile.Write(ref slot.Sequence, position + 1);
 
             // The fence orders "published" before "is the consumer parked?", matching TryPark.
@@ -88,10 +88,33 @@ internal sealed class OrderQueue : IDisposable
         }
     }
 
-    /// <summary>Waits for space; throws when the queue has been completed.</summary>
-    public async ValueTask EnqueueAsync(OrderEnvelope envelope, CancellationToken token)
+    /// <summary>
+    ///     Copies field by field. The references are mostly those the slot already holds, and leaving
+    ///     them alone avoids the garbage collector's bookkeeping for reference writes.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store(ref QueuedOrder target, in QueuedOrder order)
     {
-        while (!TryEnqueue(in envelope))
+        target.OrderId = order.OrderId;
+        target.AccountId = order.AccountId;
+        target.Price = order.Price;
+        target.Quantity = order.Quantity;
+        target.CorrelationId = order.CorrelationId;
+        target.Ticket.Seq = order.Ticket.Seq;
+        target.Ticket.Offset = order.Ticket.Offset;
+        target.Action = order.Action;
+        target.Side = order.Side;
+        target.ExecutionType = order.ExecutionType;
+        if (!ReferenceEquals(target.Ticket.Window, order.Ticket.Window)) target.Ticket.Window = order.Ticket.Window;
+        if (!ReferenceEquals(target.Symbol, order.Symbol)) target.Symbol = order.Symbol;
+        if (!ReferenceEquals(target.OnProcessed, order.OnProcessed)) target.OnProcessed = order.OnProcessed;
+        if (!ReferenceEquals(target.Details, order.Details)) target.Details = order.Details;
+    }
+
+    /// <summary>Waits for space; throws when the queue has been completed.</summary>
+    public async ValueTask EnqueueAsync(QueuedOrder order, CancellationToken token)
+    {
+        while (!TryEnqueue(in order))
         {
             if (IsCompleted) throw new InvalidOperationException("The matching engine no longer accepts orders.");
 
@@ -101,17 +124,17 @@ internal sealed class OrderQueue : IDisposable
     }
 
     /// <summary>
-    ///     Consumer only: the next envelope in place, or a null reference. It stays valid until
+    ///     Consumer only: the next order in place, or a null reference. It stays valid until
     ///     <see cref="Release" />.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ref readonly OrderEnvelope Peek()
+    public ref readonly QueuedOrder Peek()
     {
         var position = _positions.Read;
         ref var slot = ref SlotAt(position);
         return ref Volatile.Read(ref slot.Sequence) == position + 1
-            ? ref slot.Envelope
-            : ref Unsafe.NullRef<OrderEnvelope>();
+            ? ref slot.Order
+            : ref Unsafe.NullRef<QueuedOrder>();
     }
 
     /// <summary>Consumer only: gives the slot returned by <see cref="Peek" /> back to the producers.</summary>
@@ -120,12 +143,16 @@ internal sealed class OrderQueue : IDisposable
     {
         var position = _positions.Read;
         ref var slot = ref SlotAt(position);
-        slot.Envelope = default; // do not keep callbacks and traces alive
+
+        // Do not keep callbacks and traces alive. Symbols and windows are few and shared.
+        if (slot.Order.OnProcessed is not null) slot.Order.OnProcessed = null;
+        if (slot.Order.Details is not null) slot.Order.Details = null;
+
         _positions.Read = position + 1;
         Volatile.Write(ref slot.Sequence, position + _slots.Length);
     }
 
-    /// <summary>Consumer only: sleeps until an envelope arrives, the queue completes or time is up.</summary>
+    /// <summary>Consumer only: sleeps until an order arrives, the queue completes or time is up.</summary>
     public void Park(int milliseconds)
     {
         _wake.Reset();
@@ -134,7 +161,7 @@ internal sealed class OrderQueue : IDisposable
         Volatile.Write(ref _parked, 0);
     }
 
-    /// <summary>Stops accepting envelopes. Safe to call repeatedly and from any thread.</summary>
+    /// <summary>Stops accepting orders. Safe to call repeatedly and from any thread.</summary>
     public void Complete()
     {
         Interlocked.Or(ref _positions.Write, CompletedFlag);

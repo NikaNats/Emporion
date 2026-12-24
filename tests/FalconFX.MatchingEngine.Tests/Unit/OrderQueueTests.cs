@@ -6,31 +6,32 @@ namespace FalconFX.MatchingEngine.Tests.Unit;
 
 public class OrderQueueTests
 {
-    private static OrderEnvelope Envelope(long id) => new(new Order(id, OrderSide.Buy, 100, 1));
+    private static QueuedOrder Queued(long id, long accountId = 0)
+        => QueuedOrder.From(new OrderEnvelope(new Order(id, OrderSide.Buy, 100, 1, accountId)));
 
     [Fact]
     public void FullQueue_ShouldRefuseUntilASlotIsReleased()
     {
         using var queue = new OrderQueue(4);
-        for (var id = 1; id <= 4; id++) queue.TryEnqueue(Envelope(id)).Should().BeTrue();
-        queue.TryEnqueue(Envelope(5)).Should().BeFalse();
+        for (var id = 1; id <= 4; id++) queue.TryEnqueue(Queued(id)).Should().BeTrue();
+        queue.TryEnqueue(Queued(5)).Should().BeFalse();
 
-        queue.Peek().Order!.Value.Id.Should().Be(1);
+        queue.Peek().OrderId.Should().Be(1);
         queue.Release();
 
-        queue.TryEnqueue(Envelope(5)).Should().BeTrue();
+        queue.TryEnqueue(Queued(5)).Should().BeTrue();
     }
 
     [Fact]
     public async Task CompletedQueue_ShouldKeepAcceptedOrdersAndRefuseNewOnes()
     {
         using var queue = new OrderQueue(4);
-        queue.TryEnqueue(Envelope(1));
+        queue.TryEnqueue(Queued(1));
         queue.Complete();
         queue.Complete();
 
-        queue.TryEnqueue(Envelope(2)).Should().BeFalse();
-        var enqueue = async () => await queue.EnqueueAsync(Envelope(2), CancellationToken.None);
+        queue.TryEnqueue(Queued(2)).Should().BeFalse();
+        var enqueue = async () => await queue.EnqueueAsync(Queued(2), CancellationToken.None);
         await enqueue.Should().ThrowAsync<InvalidOperationException>();
 
         queue.IsDrained.Should().BeFalse();
@@ -50,16 +51,15 @@ public class OrderQueueTests
             long count = 0;
             while (!queue.IsDrained)
             {
-                ref readonly var envelope = ref queue.Peek();
-                if (Unsafe.IsNullRef(in envelope))
+                ref readonly var order = ref queue.Peek();
+                if (Unsafe.IsNullRef(in order))
                 {
                     queue.Park(10);
                     continue;
                 }
 
-                var order = envelope.Order!.Value;
-                if (order.Id != last[order.AccountId] + 1) return -1;
-                last[order.AccountId] = order.Id;
+                if (order.OrderId != last[order.AccountId] + 1) return -1;
+                last[order.AccountId] = order.OrderId;
                 count++;
                 queue.Release();
             }
@@ -70,8 +70,7 @@ public class OrderQueueTests
         await Task.WhenAll(Enumerable.Range(0, producers).Select(p => Task.Run(async () =>
         {
             for (var id = 1; id <= perProducer; id++)
-                await queue.EnqueueAsync(
-                    new OrderEnvelope(new Order(id, OrderSide.Buy, 100, 1, accountId: p)), CancellationToken.None);
+                await queue.EnqueueAsync(Queued(id, accountId: p), CancellationToken.None);
         })));
         queue.Complete();
 
@@ -91,7 +90,7 @@ public class OrderQueueTests
         }) { IsBackground = true };
         thread.Start();
 
-        queue.TryEnqueue(Envelope(1));
+        queue.TryEnqueue(Queued(1));
 
         awake.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).Should().BeTrue();
     }

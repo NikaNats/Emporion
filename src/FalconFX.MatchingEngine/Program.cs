@@ -33,33 +33,25 @@ builder.AddKafkaConsumer<Ignore, OrderMessage>("kafka", settings =>
     new OrderMessageDeserializer(new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)]))));
 
 // 2. Executed trades
-builder.AddKafkaProducer<long, TradeExecuted>(
-    "kafka",
-    settings =>
+builder.Services.AddSingleton(sp => new KafkaTradePublisher(
+    new ProducerConfig
     {
-        settings.Config.LingerMs = 5;
-        settings.Config.BatchSize = 512 * 1024; // 512KB
-        settings.Config.MessageMaxBytes = 5_242_880; // 5MB limit
-        settings.Config.BatchNumMessages = 10_000;
+        BootstrapServers = builder.Configuration.GetConnectionString("kafka"),
+        LingerMs = 5,
+        BatchSize = 512 * 1024, // 512KB
+        MessageMaxBytes = 5_242_880, // 5MB limit
+        BatchNumMessages = 10_000,
 
-        settings.Config.QueueBufferingMaxMessages = 1_000_000;
-        settings.Config.QueueBufferingMaxKbytes = 512_000;
+        QueueBufferingMaxMessages = 1_000_000,
+        QueueBufferingMaxKbytes = 512_000,
 
         // A trade is acknowledged only once all in-sync replicas have it, and broker retries
         // cannot duplicate or reorder it.
-        settings.Config.Acks = Acks.All;
-        settings.Config.EnableIdempotence = true;
-        settings.Config.EnableDeliveryReports = true; // observable delivery errors via cached handler
-        settings.Config.DeliveryReportFields = "none"; // only the error is used
-        settings.Config.CompressionType = CompressionType.Lz4;
-        settings.Config.ApplyKafkaSecurity(builder.Configuration);
-    },
-    producerBuilder =>
-    {
-        producerBuilder.SetKeySerializer(ReusingInt64Serializer.Instance);
-        producerBuilder.SetValueSerializer(ReusingProtobufSerializer<TradeExecuted>.Instance);
-    }
-);
+        Acks = Acks.All,
+        EnableIdempotence = true,
+        CompressionType = CompressionType.Lz4
+    }.ApplyKafkaSecurity(builder.Configuration),
+    sp.GetRequiredService<ILogger<KafkaTradePublisher>>()));
 
 // 3. Orders from gRPC. No linger: requests in flight already form batches under load.
 builder.AddKafkaProducer<long, SubmitOrderRequest>(
@@ -90,7 +82,7 @@ builder.Services.AddSingleton(_ => EngineOptions.FromConfiguration(builder.Confi
 });
 builder.Services.AddSingleton(sp => new EngineWorker(
     sp.GetRequiredService<ILogger<EngineWorker>>(),
-    sp.GetRequiredService<IProducer<long, TradeExecuted>>(),
+    sp.GetRequiredService<KafkaTradePublisher>(),
     options: sp.GetRequiredService<EngineOptions>()));
 builder.Services.AddSingleton<IOrderLog, KafkaOrderLog>();
 builder.Services.AddSingleton(sp =>
