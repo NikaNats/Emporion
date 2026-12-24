@@ -1,12 +1,10 @@
 ﻿using System.Runtime;
-using System.Runtime.CompilerServices;
 using System.Text;
 using Confluent.Kafka;
 using FalconFX.MatchingEngine;
 using FalconFX.MatchingEngine.Services;
 using FalconFX.Protos;
 using FalconFX.ServiceDefaults;
-using Google.Protobuf;
 
 Console.OutputEncoding = Encoding.UTF8;
 GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
@@ -17,23 +15,24 @@ builder.AddServiceDefaults();
 var authEnabled = builder.AddFalconJwtAuthentication();
 builder.AddFalconRateLimiting();
 
-// 1. Configure Kafka Consumer (manual offset store for at-least-once guarantees)
-builder.AddKafkaConsumer<Ignore, byte[]>("kafka", settings =>
+// 1. Order log consumer. KafkaWorker assigns the partitions and start offsets itself.
+builder.AddKafkaConsumer<Ignore, OrderMessage>("kafka", settings =>
 {
     settings.Config.GroupId = "matching-engine";
-    settings.Config.AutoOffsetReset = AutoOffsetReset.Earliest;
+    // The engine knows exactly where to continue. If that offset is gone it must stop, not skip orders.
+    settings.Config.AutoOffsetReset = AutoOffsetReset.Error;
     settings.Config.EnableAutoCommit = true;
     settings.Config.AutoCommitIntervalMs = 1000;
     settings.Config.EnableAutoOffsetStore = false; // store only after the engine processed the order
+    settings.Config.ConsumeResultFields = KafkaTracing.IsEnabled(builder.Configuration) ? "headers" : "none";
+    settings.Config.ApplyHighThroughputFetch();
     settings.Config.SocketTimeoutMs = 60000;
     settings.Config.ApiVersionRequestTimeoutMs = 10000;
-    settings.Config.SessionTimeoutMs = 30000;
-    settings.Config.HeartbeatIntervalMs = 3000;
-    settings.Config.MaxPollIntervalMs = 300000;
     settings.Config.ApplyKafkaSecurity(builder.Configuration);
-});
+}, consumerBuilder => consumerBuilder.SetValueDeserializer(
+    new OrderMessageDeserializer(new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)]))));
 
-// 2. Configure Typed Kafka Producer for Executed Trades
+// 2. Executed trades
 builder.AddKafkaProducer<long, TradeExecuted>(
     "kafka",
     settings =>
@@ -51,13 +50,33 @@ builder.AddKafkaProducer<long, TradeExecuted>(
         settings.Config.Acks = Acks.All;
         settings.Config.EnableIdempotence = true;
         settings.Config.EnableDeliveryReports = true; // observable delivery errors via cached handler
+        settings.Config.DeliveryReportFields = "none"; // only the error is used
         settings.Config.CompressionType = CompressionType.Lz4;
         settings.Config.ApplyKafkaSecurity(builder.Configuration);
     },
     producerBuilder =>
     {
-        producerBuilder.SetKeySerializer(Serializers.Int64);
-        producerBuilder.SetValueSerializer(SafeTradeExecutedSerializer.Instance);
+        producerBuilder.SetKeySerializer(ReusingInt64Serializer.Instance);
+        producerBuilder.SetValueSerializer(ReusingProtobufSerializer<TradeExecuted>.Instance);
+    }
+);
+
+// 3. Orders from gRPC. No linger: requests in flight already form batches under load.
+builder.AddKafkaProducer<long, SubmitOrderRequest>(
+    "kafka",
+    settings =>
+    {
+        settings.Config.LingerMs = 0;
+        settings.Config.Acks = Acks.All;
+        settings.Config.EnableIdempotence = true;
+        settings.Config.MessageTimeoutMs = 10_000; // then the client is told that the outcome is unknown
+        settings.Config.CompressionType = CompressionType.Lz4;
+        settings.Config.ApplyKafkaSecurity(builder.Configuration);
+    },
+    producerBuilder =>
+    {
+        producerBuilder.SetKeySerializer(ReusingInt64Serializer.Instance);
+        producerBuilder.SetValueSerializer(ReusingProtobufSerializer<SubmitOrderRequest>.Instance);
     }
 );
 
@@ -73,6 +92,7 @@ builder.Services.AddSingleton(sp => new EngineWorker(
     sp.GetRequiredService<ILogger<EngineWorker>>(),
     sp.GetRequiredService<IProducer<long, TradeExecuted>>(),
     options: sp.GetRequiredService<EngineOptions>()));
+builder.Services.AddSingleton<IOrderLog, KafkaOrderLog>();
 builder.Services.AddSingleton(sp =>
     new OrderRateLimiter(sp.GetRequiredService<EngineOptions>().MaxOrdersPerSecondPerClient));
 
@@ -93,7 +113,8 @@ Instrumentation.RegisterObservableMetrics(
     () => engine.OrdersProcessed,
     () => engine.TradesMatched,
     () => engine.OrdersRejectedByRisk,
-    () => engine.OrdersRejectedByBook);
+    () => engine.OrdersRejectedByBook,
+    () => engine.SelfTradeCancels);
 
 // Must run first so that authentication and rate limiting see the real client address.
 app.UseFalconForwardedHeaders();
@@ -120,19 +141,3 @@ if (authEnabled)
 app.MapGet("/", () => "FalconFX Matching Engine active (gRPC & Kafka)");
 
 await app.RunAsync();
-
-internal sealed class SafeTradeExecutedSerializer : ISerializer<TradeExecuted>
-{
-    public static readonly SafeTradeExecutedSerializer Instance = new();
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public byte[] Serialize(TradeExecuted data, SerializationContext context)
-    {
-        if (data is null) return [];
-
-        var size = data.CalculateSize();
-        var buffer = GC.AllocateUninitializedArray<byte>(size);
-        data.WriteTo(buffer);
-        return buffer;
-    }
-}

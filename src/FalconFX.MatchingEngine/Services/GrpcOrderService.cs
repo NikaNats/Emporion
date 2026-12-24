@@ -7,12 +7,101 @@ using Grpc.Core;
 
 namespace FalconFX.MatchingEngine.Services;
 
+/// <summary>
+///     Accepts order streams. Orders are appended to the order log and acknowledged once the engine
+///     has executed them from there, so "accepted" also means "survives a crash".
+/// </summary>
 public sealed class GrpcOrderService(
-    EngineWorker engine,
+    IOrderLog orderLog,
     ILogger<GrpcOrderService> logger,
     OrderRateLimiter? rateLimiter = null) : OrderService.OrderServiceBase
 {
     private const int MaxInFlightPerStream = 16_384;
+
+    /// <summary>Everything one call shares between its reader, its writer and the matching thread.</summary>
+    private sealed class OrderStream : IOrderAckReceiver, IDisposable
+    {
+        private static readonly WriteOptions MoreFollows = new(WriteFlags.BufferHint);
+        private static readonly WriteOptions FlushNow = new();
+
+        private readonly Channel<OrderAck> _acks = Channel.CreateBounded<OrderAck>(
+            new BoundedChannelOptions(MaxInFlightPerStream) { SingleWriter = false, SingleReader = true });
+
+        // A permit is held from the moment an order is read until its ack is on the wire, so the
+        // ack channel can never overflow (no lost acks) and a client that stops reading throttles
+        // only itself. The matching thread only ever does a non-blocking TryWrite.
+        private readonly SemaphoreSlim _inFlight = new(MaxInFlightPerStream, MaxInFlightPerStream);
+        private readonly CancellationTokenSource _cancellation;
+
+        // Open input plus every order without an ack; the channel completes at zero.
+        private long _pending = 1;
+
+        public OrderStream(CancellationToken callToken)
+        {
+            _cancellation = CancellationTokenSource.CreateLinkedTokenSource(callToken);
+            Token = _cancellation.Token;
+        }
+
+        public CancellationToken Token { get; }
+
+        public Task ReserveAsync() => _inFlight.WaitAsync(Token);
+
+        public void Expect() => Interlocked.Increment(ref _pending);
+
+        public void Reply(in OrderAck ack) => _acks.Writer.TryWrite(ack);
+
+        public void OnAck(in OrderAck ack)
+        {
+            Reply(in ack);
+            Settle();
+        }
+
+        public void Settle()
+        {
+            if (Interlocked.Decrement(ref _pending) == 0) _acks.Writer.TryComplete();
+        }
+
+        public async Task WriteAcksAsync(IServerStreamWriter<OrderExecutionAck> response)
+        {
+            // Reuse is safe: gRPC serializes the message before WriteAsync completes.
+            var message = new OrderExecutionAck();
+            var reader = _acks.Reader;
+            try
+            {
+                while (await reader.WaitToReadAsync(Token).ConfigureAwait(false))
+                while (reader.TryRead(out var ack))
+                {
+                    message.OrderId = ack.OrderId;
+                    message.Accepted = ack.Accepted;
+                    message.RejectReason = ack.RejectReason;
+                    message.Message = ack.Message;
+                    message.FilledQuantity = ack.FilledQuantity;
+                    message.RestingQuantity = ack.RestingQuantity;
+                    message.SelfTradeCancelledOrderIds.Clear();
+                    if (ack.SelfTradeCancelledOrderIds is { } cancelled)
+                        message.SelfTradeCancelledOrderIds.AddRange(cancelled);
+
+                    // One flush per burst instead of one per ack.
+                    response.WriteOptions = reader.TryPeek(out _) ? MoreFollows : FlushNow;
+                    await response.WriteAsync(message, Token).ConfigureAwait(false);
+                    _inFlight.Release();
+                }
+            }
+            catch
+            {
+                // Acks can no longer be delivered: stop reading orders too, otherwise the
+                // reader would wait for a permit forever.
+                await _cancellation.CancelAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            _cancellation.Dispose();
+            _inFlight.Dispose();
+        }
+    }
 
     public override async Task StreamOrders(
         IAsyncStreamReader<SubmitOrderRequest> requestStream,
@@ -25,61 +114,8 @@ public sealed class GrpcOrderService(
             ? $"account:{id}"
             : $"address:{httpContext?.Connection.RemoteIpAddress}";
 
-        // A permit is held from the moment an order is read until its ack is on the wire, so the
-        // ack channel can never overflow (no lost acks) and a client that stops reading throttles
-        // only itself. The matching thread only ever does a non-blocking TryWrite.
-        var acks = Channel.CreateBounded<OrderExecutionAck>(
-            new BoundedChannelOptions(MaxInFlightPerStream)
-            {
-                SingleWriter = false,
-                SingleReader = true
-            });
-        using var inFlightGate = new SemaphoreSlim(MaxInFlightPerStream, MaxInFlightPerStream);
-        using var stream = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
-
-        // Open input plus every order still inside the engine; the channel completes at zero.
-        long pending = 1;
-
-        void Settle()
-        {
-            if (Interlocked.Decrement(ref pending) == 0) acks.Writer.TryComplete();
-        }
-
-        void Reply(long orderId, bool accepted, int rejectReason, string message)
-            => acks.Writer.TryWrite(new OrderExecutionAck
-            {
-                OrderId = orderId,
-                Accepted = accepted,
-                RejectReason = rejectReason,
-                Message = message
-            });
-
-        Action<OrderAck> onProcessed = ack =>
-        {
-            Reply(ack.OrderId, ack.Accepted, ack.RejectReason, ack.Message);
-            Settle();
-        };
-
-        async Task WriteAcksAsync()
-        {
-            try
-            {
-                await foreach (var ack in acks.Reader.ReadAllAsync(stream.Token).ConfigureAwait(false))
-                {
-                    await responseStream.WriteAsync(ack, stream.Token).ConfigureAwait(false);
-                    inFlightGate.Release();
-                }
-            }
-            catch
-            {
-                // Acks can no longer be delivered: stop reading orders too, otherwise the
-                // reader would wait on the gate forever.
-                await stream.CancelAsync().ConfigureAwait(false);
-                throw;
-            }
-        }
-
-        var writerTask = WriteAcksAsync();
+        using var stream = new OrderStream(context.CancellationToken);
+        var writerTask = stream.WriteAcksAsync(responseStream);
 
         try
         {
@@ -88,15 +124,14 @@ public sealed class GrpcOrderService(
                 var request = requestStream.Current;
 
                 // Prevent IDOR / STP spoofing: the authenticated principal owns the AccountId.
-                var accountId = request.AccountId;
                 if (authenticatedAccountId is { } authId)
                 {
-                    if (accountId != 0 && accountId != authId)
+                    if (request.AccountId != 0 && request.AccountId != authId)
                         throw new RpcException(new Status(
                             StatusCode.PermissionDenied,
                             "Order AccountId does not match authenticated principal."));
 
-                    accountId = authId;
+                    request.AccountId = authId;
                 }
 
                 if (rateLimiter is not null &&
@@ -104,36 +139,23 @@ public sealed class GrpcOrderService(
                     throw new RpcException(new Status(
                         StatusCode.ResourceExhausted, "Order rate limit exceeded."));
 
-                await inFlightGate.WaitAsync(stream.Token).ConfigureAwait(false);
+                await stream.ReserveAsync().ConfigureAwait(false);
 
-                if (OrderRequestValidator.Validate(request) is { } error)
+                // Checked before the order is written, so garbage never reaches the log.
+                if (Validate(request) is { } error)
                 {
-                    Reply(request.Id, false, (int)OrderResult.Rejected_InvalidOrder, error);
+                    stream.Reply(new OrderAck(request.Id, false, (int)OrderResult.Rejected_InvalidOrder, error));
                     continue;
                 }
 
-                var envelope = request.Action == OrderAction.Cancel
-                    ? OrderEnvelope.Cancel(request.Id, accountId, request.Symbol, onProcessed: onProcessed)
-                    : new OrderEnvelope(
-                        new Order(
-                            request.Id,
-                            (OrderSide)request.Side,
-                            request.Price,
-                            request.Quantity,
-                            accountId,
-                            request.Symbol,
-                            (OrderExecutionType)request.OrderType),
-                        OnProcessed: onProcessed);
-
-                Interlocked.Increment(ref pending);
+                stream.Expect();
                 try
                 {
-                    if (!engine.TryEnqueueOrder(envelope))
-                        await engine.EnqueueOrderAsync(envelope, stream.Token).ConfigureAwait(false);
+                    await orderLog.AppendAsync(request, stream, stream.Token).ConfigureAwait(false);
                 }
                 catch
                 {
-                    Settle();
+                    stream.Settle();
                     throw;
                 }
             }
@@ -146,7 +168,7 @@ public sealed class GrpcOrderService(
         {
             logger.LogInformation("Client disconnected stream.");
         }
-        catch (OperationCanceledException) when (stream.IsCancellationRequested)
+        catch (OperationCanceledException) when (stream.Token.IsCancellationRequested)
         {
             // Client went away, or the writer failed (surfaced below).
         }
@@ -157,13 +179,13 @@ public sealed class GrpcOrderService(
         }
         finally
         {
-            Settle(); // input is closed; the writer ends after the last pending ack
+            stream.Settle(); // input is closed; the writer ends after the last pending ack
 
             try
             {
                 await writerTask.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (stream.IsCancellationRequested)
+            catch (OperationCanceledException) when (stream.Token.IsCancellationRequested)
             {
             }
             catch (IOException)
@@ -171,6 +193,18 @@ public sealed class GrpcOrderService(
                 logger.LogInformation("Client disconnected stream.");
             }
         }
+    }
+
+    private static string? Validate(SubmitOrderRequest request)
+    {
+        if (OrderRequestValidator.Validate(request.Action, request.Side, request.OrderType, request.Symbol)
+            is { } error)
+            return error;
+
+        // The symbol selects the partition. A cancel in another partition than its order could be
+        // executed before that order.
+        if (string.IsNullOrWhiteSpace(request.Symbol)) return "Symbol is required";
+        return InstrumentCatalog.Contains(request.Symbol) ? null : $"Unknown symbol '{request.Symbol}'";
     }
 
     private static HttpContext? TryGetHttpContext(ServerCallContext context)

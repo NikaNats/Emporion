@@ -46,8 +46,12 @@ public class AppHostProgram
             .WithReference(kafka)
             .WaitFor(kafka);
 
-        if (benchmarkMode)
-            matchingEngine = matchingEngine.WithEnvironment("BENCHMARK_MODE", "true");
+        // Snapshots live in the build output, so a clean build deletes them. The order flow here is
+        // synthetic: continue with empty books instead of stopping as a real deployment would.
+        matchingEngine = benchmarkMode
+            ? matchingEngine.WithEnvironment("BENCHMARK_MODE", "true")
+            : matchingEngine.WithEnvironment("Engine__MissingSnapshot",
+                Environment.GetEnvironmentVariable("Engine__MissingSnapshot") ?? "StartEmpty");
 
         // 5. Market Maker
         var marketMaker = builder.AddDotnetProject("market-maker",

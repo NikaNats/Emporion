@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Confluent.Kafka;
 using FalconFX.MatchingEngine.Models;
+using FalconFX.Protos;
 using FluentAssertions;
 using static FalconFX.MatchingEngine.Tests.EngineTestHelpers;
 
@@ -27,13 +28,14 @@ public class EngineSnapshotTests
     private static async Task WriteSnapshotWithRestingOrderAsync(TempDirectory directory, string sourceId)
     {
         using var engine = CreateEngine(new FakeTradeProducer(), Options(directory), enableSnapshot: true);
-        engine.VerifySnapshotSource(sourceId, _ => throw new InvalidOperationException("Nothing to verify."));
+        engine.PrepareReplay(sourceId, Log(0, 0));
         await engine.StartAsync(CancellationToken.None);
         await engine.SubmitAsync(RestingSell, new TopicPartitionOffset(Orders, 5));
         await engine.StopAsync(CancellationToken.None);
     }
 
-    private static WatermarkOffsets Range(long low, long high) => new(new Offset(low), new Offset(high));
+    private static OrderLogPartition[] Log(long low, long high, long? committed = null)
+        => [new OrderLogPartition(Orders, low, high, committed)];
 
     [Fact]
     public async Task Restart_ShouldRestoreRestingOrdersAndReplayPosition()
@@ -44,7 +46,7 @@ public class EngineSnapshotTests
         var producer = new FakeTradeProducer();
         using var engine = CreateEngine(producer, Options(directory, verify: true), enableSnapshot: true);
         engine.LoadedSnapshotOffsets.Should().ContainKey(Orders).WhoseValue.Should().Be(5);
-        engine.VerifySnapshotSource("topic-a", _ => Range(0, 6));
+        engine.PrepareReplay("topic-a", Log(0, 6)).Should().Equal(new TopicPartitionOffset(Orders, 6));
         await engine.StartAsync(CancellationToken.None);
 
         await engine.SubmitAsync(CrossingBuy);
@@ -128,7 +130,7 @@ public class EngineSnapshotTests
 
         var producer = new FakeTradeProducer();
         using var engine = CreateEngine(producer, Options(directory, verify: true), enableSnapshot: true);
-        engine.VerifySnapshotSource("topic-b", _ => Range(0, 100));
+        engine.PrepareReplay("topic-b", Log(0, 100)).Should().Equal(new TopicPartitionOffset(Orders, 0));
 
         engine.LoadedSnapshotOffsets.Should().BeEmpty();
         File.Exists(directory.SnapshotFile + ".stale").Should().BeTrue();
@@ -150,7 +152,7 @@ public class EngineSnapshotTests
         using var engine = CreateEngine(new FakeTradeProducer(),
             Options(directory, verify: true), enableSnapshot: true);
 
-        var verify = () => engine.VerifySnapshotSource("topic-a", _ => Range(low, high));
+        var verify = () => engine.PrepareReplay("topic-a", Log(low, high));
 
         verify.Should().Throw<InvalidOperationException>().WithMessage("*Orders are missing*");
         File.Exists(directory.SnapshotFile).Should().BeTrue();
@@ -201,5 +203,116 @@ public class EngineSnapshotTests
         engine.LoadedSnapshotOffsets.Should().BeEmpty();
         File.Exists(directory.SnapshotFile).Should().BeFalse();
         File.Exists(directory.SnapshotFile + ".stale").Should().BeTrue();
+    }
+
+    private static EngineOptions Lost(TempDirectory directory, MissingSnapshotPolicy policy)
+        => Options(directory, verify: true) with { MissingSnapshot = policy };
+
+    [Fact]
+    public void MissingSnapshot_AfterOrdersWereProcessed_ShouldStopByDefaultAndWriteNothing()
+    {
+        using var directory = new TempDirectory();
+        using (var engine = CreateEngine(new FakeTradeProducer(), Options(directory, verify: true), enableSnapshot: true))
+        {
+            var prepare = () => engine.PrepareReplay("topic-a", Log(0, 100, committed: 50));
+            prepare.Should().Throw<InvalidOperationException>().WithMessage("*Engine:MissingSnapshot*");
+        }
+
+        File.Exists(directory.SnapshotFile).Should().BeFalse("an empty snapshot would hide the loss at the next start");
+    }
+
+    [Theory]
+    [InlineData(MissingSnapshotPolicy.Replay, 0)]
+    [InlineData(MissingSnapshotPolicy.StartEmpty, 50)]
+    public void MissingSnapshotPolicy_ShouldDecideWhereReadingStarts(MissingSnapshotPolicy policy, long expected)
+    {
+        using var directory = new TempDirectory();
+        using var engine = CreateEngine(new FakeTradeProducer(), Lost(directory, policy), enableSnapshot: true);
+
+        engine.PrepareReplay("topic-a", Log(0, 100, committed: 50))
+            .Should().Equal(new TopicPartitionOffset(Orders, expected));
+    }
+
+    [Fact]
+    public void Replay_WithDeletedOrders_ShouldStop()
+    {
+        using var directory = new TempDirectory();
+        using var engine = CreateEngine(
+            new FakeTradeProducer(), Lost(directory, MissingSnapshotPolicy.Replay), enableSnapshot: true);
+
+        var prepare = () => engine.PrepareReplay("topic-a", Log(10, 100, committed: 50));
+
+        prepare.Should().Throw<InvalidOperationException>().WithMessage("*complete order log*");
+    }
+
+    [Fact]
+    public void FirstStart_ShouldNotNeedADecision()
+    {
+        using var directory = new TempDirectory();
+        using var engine = CreateEngine(new FakeTradeProducer(), Options(directory, verify: true), enableSnapshot: true);
+
+        engine.PrepareReplay("topic-a", Log(0, 3)).Should().Equal(new TopicPartitionOffset(Orders, 0));
+    }
+
+    [Fact]
+    public void SecondEngine_OnTheSameDirectory_ShouldBeRefused()
+    {
+        using var directory = new TempDirectory();
+        using var first = CreateEngine(new FakeTradeProducer(), Options(directory), enableSnapshot: true);
+
+        var second = () => CreateEngine(new FakeTradeProducer(), Options(directory), enableSnapshot: true);
+
+        second.Should().Throw<InvalidOperationException>().WithMessage("*Another matching engine*");
+    }
+
+    [Fact]
+    public async Task CompletedOrder_ShouldStayADuplicateAfterRestart()
+    {
+        using var directory = new TempDirectory();
+        using (var engine = CreateEngine(new FakeTradeProducer(), Options(directory), enableSnapshot: true))
+        {
+            await engine.StartAsync(CancellationToken.None);
+            await engine.SubmitAsync(RestingSell);
+            (await engine.SubmitAsync(CrossingBuy)).FilledQuantity.Should().Be(10);
+            await engine.StopAsync(CancellationToken.None);
+        }
+
+        using var restarted = CreateEngine(new FakeTradeProducer(), Options(directory), enableSnapshot: true);
+        await restarted.StartAsync(CancellationToken.None);
+        var ack = await restarted.SubmitAsync(CrossingBuy);
+        await restarted.StopAsync(CancellationToken.None);
+
+        ack.Accepted.Should().BeFalse();
+        ack.RejectReason.Should().Be((int)OrderResult.Rejected_DuplicateOrderId);
+    }
+
+    [Fact]
+    public async Task ReplayAfterACrash_ShouldProduceIdenticalTrades()
+    {
+        async Task<List<TradeExecuted>> RunAsync()
+        {
+            using var directory = new TempDirectory();
+            var producer = new FakeTradeProducer { Trades = new() };
+            using var engine = CreateEngine(producer, Options(directory, verify: true), enableSnapshot: true);
+            engine.PrepareReplay("topic-a", Log(0, 500));
+            await engine.StartAsync(CancellationToken.None);
+            var random = new Random(7);
+            for (var i = 0; i < 500; i++)
+                await engine.EnqueueOrderAsync(new OrderEnvelope(
+                    new Order(i + 1, (OrderSide)random.Next(1, 3), random.Next(98, 103), random.Next(1, 50),
+                        accountId: random.Next(1, 20), symbol: "EURUSD"),
+                    new TopicPartitionOffset(Orders, i)), TestContext.Current.CancellationToken);
+            await engine.StopAsync(CancellationToken.None);
+            return [.. producer.Trades];
+        }
+
+        var first = await RunAsync();
+        var second = await RunAsync();
+
+        first.Should().NotBeEmpty();
+        first.Select(t => t.Id).Should().OnlyHaveUniqueItems();
+        first.Should().OnlyContain(t => t.LogId != 0 && t.MakerAccountId != 0 && t.TakerAccountId != 0);
+        second.Select(t => (t.LogId, t.Id, t.MakerOrderId, t.TakerOrderId, t.Price, t.Quantity))
+            .Should().Equal(first.Select(t => (t.LogId, t.Id, t.MakerOrderId, t.TakerOrderId, t.Price, t.Quantity)));
     }
 }

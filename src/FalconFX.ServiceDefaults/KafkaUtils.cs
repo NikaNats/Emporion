@@ -1,3 +1,4 @@
+using System.Globalization;
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
 using Microsoft.Extensions.Configuration;
@@ -54,10 +55,31 @@ public static class KafkaUtils
     }
 
     /// <summary>
-    ///     Returns the broker-assigned topic ID, which changes whenever a topic (or the whole log
-    ///     directory) is recreated. Offsets are only comparable between two reads of the same ID.
+    ///     Fetch settings for consumers that must keep up with a busy topic. By default librdkafka
+    ///     pauses fetching for a full second once 100,000 messages are buffered, which caps a fast
+    ///     consumer at a fraction of what broker and network deliver.
     /// </summary>
-    public static async Task<string> GetTopicIdAsync(
+    public static ConsumerConfig ApplyHighThroughputFetch(this ConsumerConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        config.QueuedMinMessages = 500_000;
+        config.QueuedMaxMessagesKbytes = 128 * 1024; // upper bound of the read-ahead memory
+        config.FetchMaxBytes = 64 * 1024 * 1024;
+        config.MaxPartitionFetchBytes = 8 * 1024 * 1024;
+        config.FetchQueueBackoffMs = 1;
+        return config;
+    }
+
+    /// <summary>Identity and size of a topic.</summary>
+    /// <param name="Id">
+    ///     Broker-assigned topic ID, which changes whenever a topic (or the whole log directory) is
+    ///     recreated. Offsets are only comparable between two reads of the same ID.
+    /// </param>
+    /// <param name="PartitionCount">Partitions are numbered from 0 to this number minus one.</param>
+    public readonly record struct TopicInfo(string Id, int PartitionCount);
+
+    public static async Task<TopicInfo> DescribeTopicAsync(
         IConfiguration config,
         string topicName,
         CancellationToken ct = default)
@@ -72,15 +94,24 @@ public static class KafkaUtils
             .WaitAsync(ct)
             .ConfigureAwait(false);
 
-        return result.TopicDescriptions[0].TopicId.ToString();
+        var topic = result.TopicDescriptions[0];
+        return new TopicInfo(topic.TopicId.ToString(), topic.Partitions.Count);
     }
 
+    /// <summary>
+    ///     Creates the topic if it does not exist. Unless configured, it gets one replica per broker,
+    ///     up to three. With three replicas a write is acknowledged only when two brokers have it, so
+    ///     losing one broker loses no acknowledged order or trade.
+    /// </summary>
+    /// <remarks>
+    ///     <c>Kafka:ReplicationFactor</c> and <c>Kafka:MinInSyncReplicas</c> override the defaults. The
+    ///     settings of an existing topic are never changed.
+    /// </remarks>
     public static async Task EnsureTopicExistsAsync(
         IConfiguration config,
         ILogger logger,
         string topicName,
         int numPartitions = 6,
-        short replicationFactor = 1,
         CancellationToken ct = default)
     {
         var connectionString = config.GetConnectionString("kafka");
@@ -96,6 +127,8 @@ public static class KafkaUtils
         {
             try
             {
+                var (replicationFactor, minInSyncReplicas) = ResolveReplication(
+                    config, adminClient.GetMetadata(TimeSpan.FromSeconds(10)).Brokers.Count);
                 var topicSpec = new TopicSpecification
                 {
                     Name = topicName,
@@ -104,7 +137,8 @@ public static class KafkaUtils
                     Configs = new Dictionary<string, string>
                     {
                         ["max.message.bytes"] = "10485760", // 10 MB
-                        ["compression.type"] = "lz4"
+                        ["compression.type"] = "lz4",
+                        ["min.insync.replicas"] = minInSyncReplicas.ToString(CultureInfo.InvariantCulture)
                     }
                 };
 
@@ -114,8 +148,8 @@ public static class KafkaUtils
                     .WaitAsync(ct)
                     .ConfigureAwait(false);
                 logger.LogInformation(
-                    "✅ Topic '{TopicName}' created with {Partitions} partitions and a 10MB payload limit.",
-                    topicName, numPartitions);
+                    "✅ Topic '{TopicName}' created with {Partitions} partitions, {Replicas} replica(s) and a 10MB payload limit.",
+                    topicName, numPartitions, replicationFactor);
                 return;
             }
             catch (CreateTopicsException e) when (e.Results[0].Error.Code == ErrorCode.TopicAlreadyExists)
@@ -137,6 +171,30 @@ public static class KafkaUtils
                 throw;
             }
         }
+    }
+
+    internal static (short ReplicationFactor, int MinInSyncReplicas) ResolveReplication(
+        IConfiguration config, int brokerCount)
+    {
+        var replicas = ReadPositive(config, "Kafka:ReplicationFactor") ?? Math.Clamp(brokerCount, 1, 3);
+
+        // One less than the replicas keeps the topic writable while a broker is down.
+        var minInSync = ReadPositive(config, "Kafka:MinInSyncReplicas") ?? Math.Max(1, replicas - 1);
+        if (minInSync > replicas)
+            throw new InvalidOperationException(
+                $"Kafka:MinInSyncReplicas ({minInSync}) must not exceed the replication factor ({replicas}).");
+
+        return (checked((short)replicas), minInSync);
+    }
+
+    private static int? ReadPositive(IConfiguration config, string key)
+    {
+        var value = config[key];
+        if (string.IsNullOrWhiteSpace(value)) return null;
+
+        return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
+            ? parsed
+            : throw new InvalidOperationException($"{key} must be a positive integer, got '{value}'.");
     }
 
     private static bool IsTransient(ErrorCode code) => code is

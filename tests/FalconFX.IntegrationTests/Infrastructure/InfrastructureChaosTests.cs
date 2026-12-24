@@ -152,7 +152,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
                                                  """, cancellationToken);
         }
 
-        var mockConsumer = Substitute.For<IConsumer<Ignore, byte[]>>();
+        var mockConsumer = Substitute.For<IConsumer<Ignore, TradeMessage>>();
         var mockRedis = Substitute.For<IConnectionMultiplexer>();
         var mockRedisDb = Substitute.For<IDatabase>();
         mockRedis.GetDatabase(Arg.Any<int>(), Arg.Any<object>()).Returns(mockRedisDb);
@@ -204,6 +204,20 @@ public class InfrastructureChaosTests : IAsyncLifetime
             using var scope = serviceProvider.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TradeDbContext>();
             return await db.Trades.CountAsync(cancellationToken) == 1;
+        }, TimeSpan.FromSeconds(15), cancellationToken);
+
+        // The table was created by an older version, so this also covers the schema upgrade: a repeat
+        // of the same trade is dropped, the same ID in another order log is a different trade.
+        await worker.EnqueueWorkItemForTest(new TradeWorkItem(record, new TopicPartitionOffset("trades", 0, 2)));
+        await worker.EnqueueWorkItemForTest(new TradeWorkItem(
+            record with { LogId = 5, MakerAccountId = 7, TakerAccountId = 8 },
+            new TopicPartitionOffset("trades", 0, 3)));
+        await WaitUntilAsync(async () =>
+        {
+            using var scope = serviceProvider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TradeDbContext>();
+            var stored = await db.Trades.OrderBy(t => t.LogId).ToListAsync(cancellationToken);
+            return stored is [{ LogId: 0 }, { LogId: 5, MakerAccountId: 7, TakerAccountId: 8 }];
         }, TimeSpan.FromSeconds(15), cancellationToken);
 
         await cts.CancelAsync();

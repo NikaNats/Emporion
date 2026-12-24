@@ -21,7 +21,8 @@ public static class Instrumentation
         Func<long> getOrdersProcessed,
         Func<long> getTradesCreated,
         Func<long> getRiskRejected,
-        Func<long> getBookRejected)
+        Func<long> getBookRejected,
+        Func<long> getSelfTradeCancels)
     {
         Meter.CreateObservableCounter(
             "orders_processed",
@@ -46,5 +47,11 @@ public static class Instrumentation
             getBookRejected,
             "{orders}",
             "Total orders rejected by the order book");
+
+        Meter.CreateObservableCounter(
+            "orders_cancelled_self_trade",
+            getSelfTradeCancels,
+            "{orders}",
+            "Resting orders cancelled to prevent a self-trade");
     }
 }

@@ -42,7 +42,7 @@ public class GrpcOrderStreamTests
         public async Task WriteAsync(OrderExecutionAck message, CancellationToken cancellationToken)
         {
             await ready.WaitAsync(cancellationToken);
-            Acks.Add(message);
+            Acks.Add(message.Clone()); // the service reuses the message
         }
     }
 
@@ -57,7 +57,7 @@ public class GrpcOrderStreamTests
         const int count = 40_000;
         using var engine = CreateEngine(new FakeTradeProducer());
         await engine.StartAsync(CancellationToken.None);
-        var service = new GrpcOrderService(engine, NullLogger<GrpcOrderService>.Instance);
+        var service = new GrpcOrderService(new InProcessOrderLog(engine), NullLogger<GrpcOrderService>.Instance);
         var requests = new RequestStream(Enumerable.Range(1, count).Select(i => Sell(i)).ToList());
         var clientReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var responses = new ResponseStream(clientReady.Task);
@@ -81,7 +81,7 @@ public class GrpcOrderStreamTests
     {
         using var engine = CreateEngine(new FakeTradeProducer());
         await engine.StartAsync(CancellationToken.None);
-        var service = new GrpcOrderService(engine, NullLogger<GrpcOrderService>.Instance);
+        var service = new GrpcOrderService(new InProcessOrderLog(engine), NullLogger<GrpcOrderService>.Instance);
 
         var noSide = Sell(1);
         noSide.Side = 0;
@@ -91,13 +91,17 @@ public class GrpcOrderStreamTests
         badType.OrderType = (OrderType)42;
         var badAction = Sell(4);
         badAction.Action = (OrderAction)42;
+        var unknownSymbol = Sell(5);
+        unknownSymbol.Symbol = "NOPE";
+        var cancelWithoutSymbol = new SubmitOrderRequest { Id = 6, Action = OrderAction.Cancel };
         var responses = new ResponseStream(Task.CompletedTask);
 
-        await service.StreamOrders(new RequestStream([noSide, noSymbol, badType, badAction]), responses,
+        await service.StreamOrders(
+            new RequestStream([noSide, noSymbol, badType, badAction, unknownSymbol, cancelWithoutSymbol]), responses,
             Substitute.For<ServerCallContext>());
         await engine.StopAsync(CancellationToken.None);
 
-        responses.Acks.Should().HaveCount(4).And.OnlyContain(a =>
+        responses.Acks.Should().HaveCount(6).And.OnlyContain(a =>
             !a.Accepted && a.RejectReason == (int)OrderResult.Rejected_InvalidOrder);
         engine.OrdersProcessed.Should().Be(0);
     }

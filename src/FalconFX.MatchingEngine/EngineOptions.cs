@@ -2,6 +2,19 @@ using System.Globalization;
 
 namespace FalconFX.MatchingEngine;
 
+/// <summary>What to do when orders were processed before but their snapshot is gone.</summary>
+public enum MissingSnapshotPolicy
+{
+    /// <summary>Do not start: the resting orders cannot be restored without a decision.</summary>
+    Stop,
+
+    /// <summary>Rebuild the books from the first order. Needs an order log that is still complete.</summary>
+    Replay,
+
+    /// <summary>Accept that all resting orders are lost and continue after the last committed order.</summary>
+    StartEmpty
+}
+
 /// <summary>
 ///     Engine settings, read from configuration (<c>Engine:*</c> in appsettings, environment
 ///     variables such as <c>Engine__ShardCount</c>, or the <c>FALCONFX_*</c> aliases).
@@ -15,7 +28,10 @@ public sealed record EngineOptions
     /// <summary>First CPU core to pin matching threads to; -1 leaves scheduling to the OS.</summary>
     public int PinCore { get; init; } = -1;
 
-    /// <summary>Snowflake node id used for trade ids.</summary>
+    /// <summary>
+    ///     Snowflake node id for trades of orders that were enqueued in-process. Orders from Kafka get
+    ///     a trade id from their log position instead.
+    /// </summary>
     public int NodeId { get; init; }
 
     /// <summary>Benchmark runs use ephemeral infrastructure, so snapshots are disabled.</summary>
@@ -25,7 +41,7 @@ public sealed record EngineOptions
     public bool AllowVolatileSharding { get; init; }
 
     /// <summary>
-    ///     When set, matching does not start until <see cref="EngineWorker.VerifySnapshotSource" />
+    ///     When set, matching does not start until <see cref="EngineWorker.PrepareReplay" />
     ///     has checked the restored snapshot against the live Kafka log.
     /// </summary>
     public bool RequireSnapshotVerification { get; init; }
@@ -34,11 +50,20 @@ public sealed record EngineOptions
 
     public TimeSpan SnapshotInterval { get; init; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>What to do when the snapshot of an order log that was already processed is missing.</summary>
+    public MissingSnapshotPolicy MissingSnapshot { get; init; } = MissingSnapshotPolicy.Stop;
+
     /// <summary>Capacity of each shard's inbound order queue; a full queue applies backpressure.</summary>
     public int QueueCapacity { get; init; } = 65_536;
 
     /// <summary>Overrides the resting-order capacity of every instrument.</summary>
     public int? OrderPoolSize { get; init; }
+
+    /// <summary>
+    ///     Finished orders remembered at least per instrument (up to twice as many), so that a resent
+    ///     order is rejected instead of trading again. Each one adds 16 bytes to every snapshot.
+    /// </summary>
+    public int CompletedOrderWindow { get; init; } = OrderBook.DefaultCompletedOrderWindow;
 
     /// <summary>
     ///     Sustained gRPC orders per second allowed per client; 0 disables the limit, which is also
@@ -66,6 +91,13 @@ public sealed record EngineOptions
             AllowVolatileSharding = ReadBool(configuration, "Engine:AllowVolatileSharding") ?? false,
             SnapshotDirectory = Read(configuration, "Engine:SnapshotDirectory", "FALCONFX_SNAPSHOT_DIR")
                                 ?? defaults.SnapshotDirectory,
+            MissingSnapshot = ReadPolicy(configuration, "Engine:MissingSnapshot"),
+            CompletedOrderWindow = ReadInt(configuration, "Engine:CompletedOrderWindow") switch
+            {
+                null => defaults.CompletedOrderWindow,
+                < 0 => throw new InvalidOperationException("Engine:CompletedOrderWindow must not be negative."),
+                { } window => window
+            },
             QueueCapacity = ReadPositive(configuration, "Engine:QueueCapacity") ?? defaults.QueueCapacity,
             OrderPoolSize = ReadPositive(configuration, "Engine:OrderPoolSize"),
             MaxOrdersPerSecondPerClient =
@@ -101,6 +133,17 @@ public sealed record EngineOptions
         return value is <= 0
             ? throw new InvalidOperationException($"{key} must be positive, got {value}.")
             : value;
+    }
+
+    private static MissingSnapshotPolicy ReadPolicy(IConfiguration configuration, string key)
+    {
+        var value = Read(configuration, key);
+        if (value is null) return MissingSnapshotPolicy.Stop;
+
+        return Enum.TryParse<MissingSnapshotPolicy>(value, ignoreCase: true, out var policy) && Enum.IsDefined(policy)
+            ? policy
+            : throw new InvalidOperationException(
+                $"{key} must be {string.Join(", ", Enum.GetNames<MissingSnapshotPolicy>())}, got '{value}'.");
     }
 
     private static bool? ReadBool(IConfiguration configuration, string key)

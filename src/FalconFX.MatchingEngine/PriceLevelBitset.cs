@@ -72,20 +72,20 @@ public sealed class PriceLevelBitset
         return (l0Idx << 6) + (63 - BitOperations.LeadingZeroCount(_l0[l0Idx]));
     }
 
-    /// <summary>Invokes <paramref name="onLevel" /> for every active price index, ascending.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void ForEachSetIndexAscending(Action<int> onLevel)
+    /// <summary>Lowest set index that is at or above <paramref name="from" />, or -1.</summary>
+    public int FindNext(int from)
     {
-        for (var w = 0; w < _l0.Length; w++)
+        var w = from >> 6;
+        if (w >= _l0.Length) return -1;
+
+        var word = _l0[w] & (ulong.MaxValue << (from & 63));
+        while (word == 0)
         {
-            var word = _l0[w];
-            while (word != 0)
-            {
-                var bit = BitOperations.TrailingZeroCount(word);
-                onLevel((w << 6) + bit);
-                word &= word - 1; // clear lowest set bit
-            }
+            if (++w == _l0.Length) return -1;
+            word = _l0[w];
         }
+
+        return (w << 6) + BitOperations.TrailingZeroCount(word);
     }
 
     public void Reset()

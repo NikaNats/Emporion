@@ -9,14 +9,39 @@ namespace FalconFX.MatchingEngine;
 ///     <c>magic | version | sourceId | offsets | books | SHA-256</c>.
 ///     The hash detects corruption, not tampering: protect the directory with file permissions.
 /// </summary>
-internal sealed class SnapshotStore(string directory)
+internal sealed class SnapshotStore(string directory) : IDisposable
 {
+    private FileStream? _lock;
+
     private const string FileName = "orderbook.snapshot.bin";
     private const uint Magic = 0x50534646; // "FFSP"
-    private const int Version = 2;
+    private const int Version = 3;
+    private const int VersionWithoutCompletedOrders = 2;
     private const int HashLength = 32;
 
     public string Path { get; } = System.IO.Path.Combine(directory, FileName);
+
+    /// <summary>
+    ///     Claims the directory for this process. Two engines writing the same snapshot file would
+    ///     overwrite each other's state. The operating system drops the claim when the process dies.
+    /// </summary>
+    public void Acquire()
+    {
+        Directory.CreateDirectory(directory);
+        var lockPath = System.IO.Path.Combine(directory, "engine.lock");
+        try
+        {
+            _lock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException ex)
+        {
+            throw new InvalidOperationException(
+                $"Another matching engine is using '{directory}' (lock file '{lockPath}'). " +
+                "Stop it, or give this one its own Engine:SnapshotDirectory.", ex);
+        }
+    }
+
+    public void Dispose() => _lock?.Dispose();
 
     /// <summary>
     ///     Serializes the books into <paramref name="buffer" /> (reused between snapshots). This is
@@ -48,6 +73,7 @@ internal sealed class SnapshotStore(string directory)
         {
             writer.Write(symbol);
             book.WriteSnapshot(writer);
+            book.WriteCompletedOrders(writer);
         }
     }
 
@@ -111,10 +137,13 @@ internal sealed class SnapshotStore(string directory)
 
         // Version 1 files have no header and start with the (small) offset count. They are still
         // read so that upgrading the engine does not drop resting orders.
+        var hasCompletedOrders = false;
         var offsetCount = reader.ReadInt32();
         if (unchecked((uint)offsetCount) == Magic)
         {
-            if (reader.ReadInt32() != Version)
+            var version = reader.ReadInt32();
+            hasCompletedOrders = version == Version;
+            if (!hasCompletedOrders && version != VersionWithoutCompletedOrders)
                 throw new InvalidDataException("Snapshot format is not supported by this version.");
 
             sourceId = reader.ReadString();
@@ -136,6 +165,7 @@ internal sealed class SnapshotStore(string directory)
             var book = bookFor(symbol)
                        ?? throw new InvalidDataException($"Snapshot contains unknown symbol '{symbol}'.");
             book.LoadSnapshot(reader);
+            if (hasCompletedOrders) book.LoadCompletedOrders(reader);
         }
 
         return true;

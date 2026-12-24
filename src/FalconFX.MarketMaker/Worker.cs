@@ -1,22 +1,24 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
-using System.Runtime.CompilerServices;
 using Confluent.Kafka;
 using FalconFX.Protos;
 using FalconFX.ServiceDefaults;
-using Google.Protobuf;
 
 namespace FalconFX.MarketMaker;
 
 /// <summary>
 ///     Ultra-low latency, high-throughput Market Maker worker node.
-///     Generates high-frequency synthetic order streams using thread-safe serialization,
-///     uninitialized array allocation, and deterministic Kafka key partitioning.
+///     Generates high-frequency synthetic order streams using buffer-reusing
+///     serialization and deterministic Kafka key partitioning.
 /// </summary>
 public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : BackgroundService
 {
     private const string ServiceName = "MarketMaker";
     private const string TopicName = "orders";
+    private static readonly TopicPartition OrdersPartition = new(TopicName, Partition.Any);
+
+    /// <summary>Shared and never modified; the client would otherwise allocate one per message.</summary>
+    private static readonly Headers NoHeaders = new();
     private const int DefaultBatchSize = 100;
     private const int DefaultBatchIntervalMs = 10;
     private const int StatsReportInterval = 50_000;
@@ -64,8 +66,8 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
 
         // 3. Construct Producer using Custom Fast Protobuf Serializer and Long Keys
         using var producer = new ProducerBuilder<long, SubmitOrderRequest>(producerConfig)
-            .SetKeySerializer(Serializers.Int64)
-            .SetValueSerializer(ProtobufSubmitOrderSerializer.Instance)
+            .SetKeySerializer(ReusingInt64Serializer.Instance)
+            .SetValueSerializer(ReusingProtobufSerializer<SubmitOrderRequest>.Instance)
             .Build();
 
         _logger.LogProducerStarted();
@@ -124,14 +126,14 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
                     }
                     else
                     {
-                        message.Headers = null;
+                        message.Headers = NoHeaders;
                     }
 
                     // Never block shutdown forever when Kafka is unavailable and the buffer is full.
                     while (!stoppingToken.IsCancellationRequested)
                         try
                         {
-                            producer.Produce(TopicName, message, _deliveryHandler);
+                            producer.Produce(OrdersPartition, message, _deliveryHandler);
                             ordersSent++;
                             break;
                         }
@@ -209,29 +211,11 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
             CompressionType = CompressionType.Lz4,
             Acks = Acks.Leader,
             EnableDeliveryReports = true,
+            DeliveryReportFields = "none", // only the error is used
             MessageTimeoutMs = 5000,
             SocketTimeoutMs = 5000
         };
 
         return producerConfig.ApplyKafkaSecurity(config);
-    }
-}
-
-/// <summary>
-///     High-performance Protobuf serializer using uninitialized memory.
-/// </summary>
-internal sealed class ProtobufSubmitOrderSerializer : ISerializer<SubmitOrderRequest>
-{
-    public static readonly ProtobufSubmitOrderSerializer Instance = new();
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public byte[] Serialize(SubmitOrderRequest data, SerializationContext context)
-    {
-        ArgumentNullException.ThrowIfNull(data);
-
-        var size = data.CalculateSize();
-        var buffer = GC.AllocateUninitializedArray<byte>(size);
-        data.WriteTo(buffer.AsSpan());
-        return buffer;
     }
 }

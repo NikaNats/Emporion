@@ -22,4 +22,8 @@ internal static class InstrumentCatalog
         // Scaled in $1 ticks ($50,000 .. $150,000 -> 100,001 levels <= 262,144).
         new("BTCUSD", 50_000, 150_000, 1_000, 200_000_000, 5_000)
     ];
+
+    private static readonly HashSet<string> Symbols = new(All.Select(i => i.Symbol), StringComparer.Ordinal);
+
+    public static bool Contains(string symbol) => Symbols.Contains(symbol);
 }

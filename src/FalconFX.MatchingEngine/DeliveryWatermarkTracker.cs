@@ -32,8 +32,12 @@ public sealed class DeliveryWatermarkTracker
         internal readonly long Seq;
         internal readonly uint Generation;
 
-        internal OrderAckTicket(PartitionWindow? window, long seq, uint generation)
+        /// <summary>Kafka offset of the order, or -1 for an order that did not come from Kafka.</summary>
+        internal readonly long Offset;
+
+        internal OrderAckTicket(PartitionWindow? window, long seq, uint generation, long offset)
         {
+            Offset = offset;
             Window = window;
             Seq = seq;
             Generation = generation;
@@ -59,8 +63,11 @@ public sealed class DeliveryWatermarkTracker
         long Seq,
         long Offset);
 
-    internal sealed class PartitionWindow(DeliveryWatermarkTracker owner)
+    internal sealed class PartitionWindow(DeliveryWatermarkTracker owner, int partition)
     {
+        /// <summary>Partition of the orders topic, or -1 for orders that did not come from Kafka.</summary>
+        public int Partition => partition;
+
         private readonly Lock _lock = new();
         private TicketEntry[] _ring = new TicketEntry[4096];
         private long _head;
@@ -112,7 +119,7 @@ public sealed class DeliveryWatermarkTracker
                 entry.Completed = 0;
 
                 _tail++;
-                return new OrderAckTicket(this, seq, generation);
+                return new OrderAckTicket(this, seq, generation, offset);
             }
         }
 
@@ -225,9 +232,14 @@ public sealed class DeliveryWatermarkTracker
                 var nextOffset = safeOffset + 1;
                 if (nextOffset <= _lastStoredNextOffset) return null;
 
-                _lastStoredNextOffset = nextOffset;
                 return nextOffset;
             }
+        }
+
+        public void MarkStored(long nextOffset)
+        {
+            lock (_lock)
+                _lastStoredNextOffset = nextOffset;
         }
     }
 
@@ -235,7 +247,7 @@ public sealed class DeliveryWatermarkTracker
     private readonly PartitionWindow _directWindow;
     private int _hasPermanentFailure;
 
-    public DeliveryWatermarkTracker() => _directWindow = new PartitionWindow(this);
+    public DeliveryWatermarkTracker() => _directWindow = new PartitionWindow(this, -1);
 
     /// <summary>
     ///     Enqueues a ticket. Kafka envelopes must be ticketed in strict consumption order (the
@@ -247,8 +259,10 @@ public sealed class DeliveryWatermarkTracker
             ? _directWindow.Enqueue(-1)
             : WindowFor(offset.TopicPartition).Enqueue(offset.Offset.Value);
 
-    private PartitionWindow WindowFor(TopicPartition partition)
-        => _windows.GetOrAdd(partition, static (_, tracker) => new PartitionWindow(tracker), this);
+    /// <summary>The consumer keeps this per partition instead of looking it up for every order.</summary>
+    internal PartitionWindow WindowFor(TopicPartition partition)
+        => _windows.GetOrAdd(partition,
+            static (key, tracker) => new PartitionWindow(tracker, key.Partition.Value), this);
 
     private void ReportPermanentFailure() => Volatile.Write(ref _hasPermanentFailure, 1);
 
@@ -300,7 +314,7 @@ public sealed class DeliveryWatermarkTracker
         }
     }
 
-    public void DrainTo(IConsumer<Ignore, byte[]> consumer, ILogger logger, bool enforceSnapshotCap)
+    public void DrainTo<TKey, TValue>(IConsumer<TKey, TValue> consumer, ILogger logger, bool enforceSnapshotCap)
     {
         foreach (var (partition, window) in _windows)
         {
@@ -310,6 +324,7 @@ public sealed class DeliveryWatermarkTracker
             try
             {
                 consumer.StoreOffset(new TopicPartitionOffset(partition, nextOffset.Value));
+                window.MarkStored(nextOffset.Value); // only now: a failed store is tried again
             }
             catch (KafkaException ex)
             {

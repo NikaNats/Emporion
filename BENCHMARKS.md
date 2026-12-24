@@ -4,6 +4,28 @@
 > **Runner:** BenchmarkDotNet 0.16.0-preview.2, in-process Aspire 17 end-to-end harness (`Aspire.Hosting.Testing`), `Stopwatch` harnesses  
 > **Measured:** 2026-11-29, Release
 
+## Kafka to Kafka, before and after the log-based engine (2026-12-24)
+
+Different machine from the rest of this file: a 4-vCPU cloud container (Intel Xeon, 2.60 GHz, Linux, .NET 11.0.1) that also runs the single Kafka broker. **Before** is commit `7cb36a1`. The `orders` topic holds 2,000,000 EURUSD orders at three prices, which produce 888,389 trades. Timing starts after the first 10% and ends when the last order is processed. The versions alternated. The harness is a throwaway project and not part of the repository.
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Orders / sec, median of three (range) | 165,555 (161,315–167,388) | **433,147** (388,842–476,861) |
+| Orders / sec with snapshots, one run | 166,202 | 412,244 |
+| Allocated bytes / order | 1,047 | 176 |
+| Total GC pause, median | 515 ms | 117 ms |
+| CPU time / order | 7.1 µs | 4.9 µs |
+
+* **Before**, the consumer's read-ahead defaults were the limit: the same client without any engine also read 167,000 messages/s, and 936,000 with larger buffers.
+* **Now** the matching thread is the limit. It also serializes trades and hands them to the Kafka client.
+* The remaining allocation is the Kafka client's delivery report for each trade.
+
+Matching thread alone, fed from memory with 1,500,000 orders per round and a stub producer, two processes of four rounds each: 0 bytes per order in both versions after warm-up. The machine was too noisy for a precise ratio: random prices gave 0.53–1.17 M/s before and 0.93–1.53 M/s after.
+
+**One part became slower.** Remembering finished orders, which stops a resent order from trading twice, costs the order book extra memory accesses: filling a resting order took about 255 ns against 205 ns before in the quieter runs. `Engine:CompletedOrderWindow=0` removes the cost and the protection.
+
+---
+
 ## How these numbers were taken
 
 * One benchmark process at a time, on a laptop on AC power with the Windows "Balanced" plan. The machine was idle when the run started.
@@ -21,7 +43,7 @@
 | **0. Tick-to-trade** | Risk check + order book match + callback, one pinned core | **14.6 M orders/s** (13.0–15.4) | 5 |
 | **1. Order book** (BenchmarkDotNet) | 1,000 mixed-price orders against the book | **33 ns / order**, no allocation | BDN |
 | **Engine thread** | Dedicated matching thread fed from memory, stub producer | **2.97 M orders/s** (2.80–3.03) | 9 |
-| **2. Internal pipeline** | Protobuf parse + channel + engine thread, 500,000 orders | **1.74 M orders/s** (1.65–1.93) | 5 |
+| **2. Internal pipeline** | Protobuf decode + queue + engine thread, 500,000 orders | **1.74 M orders/s** (1.65–1.93) | 5 |
 | **3. End to end** | Kafka → engine → Kafka → TradeProcessor → PostgreSQL, 50,000 orders | **27,100 orders/s** (24,400–27,300) | 5 |
 
 The levels measure different things, so their throughputs are not comparable with each other. "Time per order" derived from any of them is elapsed time divided by order count, not a request latency.

@@ -1,5 +1,8 @@
 using System.Diagnostics;
-using System.Threading.Channels;
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using Confluent.Kafka;
 using FalconFX.MatchingEngine.Models;
 using FalconFX.MatchingEngine.Services;
@@ -15,7 +18,11 @@ namespace FalconFX.MatchingEngine;
 /// </summary>
 public sealed class EngineWorker : BackgroundService
 {
-    private const string TradesTopic = "trades";
+    private static readonly TopicPartition TradesPartition = new("trades", Partition.Any);
+
+    /// <summary>Shared and never modified; the client would otherwise allocate one per message.</summary>
+    private static readonly Headers NoHeaders = new();
+
     private const int SnapshotIntervalOrders = 100_000;
 
     /// <summary>While busy, the snapshot clock is only read once per this many envelopes.</summary>
@@ -34,21 +41,19 @@ public sealed class EngineWorker : BackgroundService
         public MatchingShard(EngineWorker engine, int index, int queueCapacity)
         {
             Index = index;
-            Channel = System.Threading.Channels.Channel.CreateBounded<OrderEnvelope>(
-                new BoundedChannelOptions(queueCapacity)
-                {
-                    FullMode = BoundedChannelFullMode.Wait,
-                    SingleReader = true,
-                    SingleWriter = false
-                });
+            Queue = new OrderQueue(queueCapacity);
 
             // Created once per shard: a lambda at the call site would allocate for every order.
             OnTrade = trade => engine.PublishTrade(this, in trade);
+            OnSelfTradeCancel = orderId =>
+            {
+                SelfTradeCancels++;
+                (CurrentSelfTradeCancels ??= []).Add(orderId);
+            };
         }
 
         public readonly int Index;
-        public readonly Channel<OrderEnvelope> Channel;
-        public readonly ManualResetEventSlim Signal = new(false);
+        public readonly OrderQueue Queue;
         public readonly Dictionary<string, InstrumentConfig> Instruments = new(StringComparer.Ordinal);
         public readonly TradeExecuted ReusableTradeProto = new();
         public readonly Message<long, TradeExecuted> ReusableTradeMessage = new();
@@ -56,18 +61,23 @@ public sealed class EngineWorker : BackgroundService
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly Stopwatch SnapshotClock = Stopwatch.StartNew();
         public readonly TradeCallback OnTrade;
+        public readonly Action<long> OnSelfTradeCancel;
 
         // Context of the order currently being matched, read by OnTrade.
         public Activity? CurrentActivity;
         public string CurrentSymbol = "";
         public long CurrentPartitionKey;
         public DeliveryWatermarkTracker.OrderAckTicket CurrentTicket;
+        public int CurrentFills;
+        public long CurrentFilledQuantity;
+        public List<long>? CurrentSelfTradeCancels;
 
         public Thread? Thread;
         public long OrdersProcessed;
         public long OrdersRejectedByRisk;
         public long OrdersRejectedByBook;
         public long TradesMatched;
+        public long SelfTradeCancels;
         public long EnvelopesSinceSnapshot;
     }
 
@@ -83,6 +93,7 @@ public sealed class EngineWorker : BackgroundService
     private readonly TaskCompletionSource _matchingCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    // Only for orders without a log position (in-process callers); see TradeIdentity for the rest.
     private readonly SnowflakeIdGenerator? _tradeIdGenerator;
     private long _nextTradeId;
 
@@ -93,6 +104,10 @@ public sealed class EngineWorker : BackgroundService
     private Task _snapshotWrite = Task.CompletedTask;
     private volatile bool _snapshotRetryNeeded;
     private string _snapshotSourceId = "";
+    private bool _snapshotRestored;
+
+    /// <summary>Short form of the order log's identity, published with every trade.</summary>
+    private long _logId;
 
     // Closed until the restored snapshot has been checked against the live Kafka log.
     private readonly ManualResetEventSlim _startGate;
@@ -138,22 +153,35 @@ public sealed class EngineWorker : BackgroundService
 
         // Register each instrument only in the shard that owns it.
         foreach (var definition in InstrumentCatalog.All)
+        {
+            // Every fill of an order needs its own number in the trade ID.
+            if (definition.MaxOrderQuantity > TradeIdentity.MaxFillsPerOrder)
+                throw new InvalidOperationException(
+                    $"{definition.Symbol}: MaxOrderQuantity must not exceed {TradeIdentity.MaxFillsPerOrder}.");
+
             _shards[ShardIndexFor(definition.Symbol)].Instruments[definition.Symbol] = new InstrumentConfig(
                 new OrderBook(definition.MinPrice, definition.MaxPrice,
-                    _options.OrderPoolSize ?? definition.PoolSize),
+                    _options.OrderPoolSize ?? definition.PoolSize, _options.CompletedOrderWindow),
                 new PreTradeRiskChecker(
                     definition.MaxOrderQuantity, definition.MaxNotionalValue, definition.MaxPriceDeviation),
                 KafkaPartitioning.GetSymbolKey(definition.Symbol));
+        }
 
         _snapshotStore = new SnapshotStore(_options.SnapshotDirectory);
-        if (_enableSnapshot) LoadSnapshot();
+        if (_enableSnapshot)
+        {
+            _snapshotStore.Acquire();
+            LoadSnapshot();
+        }
 
         _startGate = new ManualResetEventSlim(!(_enableSnapshot && _options.RequireSnapshotVerification));
         _sourceVerified = _startGate.IsSet;
     }
 
     private int ShardIndexFor(in OrderEnvelope envelope)
-        => ShardIndexFor(envelope.Order?.Symbol ?? envelope.CancelSymbol ?? InstrumentCatalog.DefaultSymbol);
+        => _shardCount == 1
+            ? 0
+            : ShardIndexFor(envelope.Order?.Symbol ?? envelope.CancelSymbol ?? InstrumentCatalog.DefaultSymbol);
 
     private int ShardIndexFor(string symbol)
         => (int)(KafkaPartitioning.GetSymbolKey(symbol) % (uint)_shardCount);
@@ -161,6 +189,7 @@ public sealed class EngineWorker : BackgroundService
     public long OrdersProcessed => SumShards(static s => Volatile.Read(ref s.OrdersProcessed));
     public long OrdersRejectedByRisk => SumShards(static s => Volatile.Read(ref s.OrdersRejectedByRisk));
     public long OrdersRejectedByBook => SumShards(static s => Volatile.Read(ref s.OrdersRejectedByBook));
+    public long SelfTradeCancels => SumShards(static s => Volatile.Read(ref s.SelfTradeCancels));
     public long TradesMatched => SumShards(static s => Volatile.Read(ref s.TradesMatched));
 
     private long SumShards(Func<MatchingShard, long> selector)
@@ -173,80 +202,117 @@ public sealed class EngineWorker : BackgroundService
     public DeliveryWatermarkTracker WatermarkTracker => _watermarkTracker;
     public Task MatchingCompletion => _matchingCompletion.Task;
 
-    /// <summary>Offsets from the last atomic snapshot; KafkaWorker seeks to offset + 1.</summary>
+    /// <summary>Receives the outcome of orders that carry a correlation ID. Set before orders arrive.</summary>
+    public IOrderAckRouter? AckRouter { get; set; }
+
+    /// <summary>Last offset per partition that is contained in the restored snapshot.</summary>
     public IReadOnlyDictionary<TopicPartition, long> LoadedSnapshotOffsets { get; private set; } =
         new Dictionary<TopicPartition, long>();
 
     /// <summary>
-    ///     Checks the restored snapshot against the live order log and then lets matching start.
-    ///     Must be called before any Kafka order is enqueued.
+    ///     Checks the restored books against the live order log, returns the offset from which every
+    ///     partition must be read, and then lets matching start. Must be called before any Kafka
+    ///     order is enqueued.
     /// </summary>
     /// <param name="sourceId">Identity of the order log (the Kafka topic ID).</param>
-    /// <param name="watermarks">Returns the low and high watermark of a partition.</param>
+    /// <param name="partitions">Every partition of the order log.</param>
     /// <remarks>
-    ///     A snapshot of a different log (the topic was recreated) is quarantined and the books
-    ///     start empty. A snapshot of the same log whose replay position no longer exists means
-    ///     orders were lost; that throws so an operator decides instead of the engine guessing.
+    ///     A snapshot of a different log (the topic was recreated) is quarantined. When orders are
+    ///     missing, because the replay position no longer exists or because the snapshot is gone,
+    ///     this throws so an operator decides instead of the engine guessing.
     /// </remarks>
-    public void VerifySnapshotSource(string sourceId, Func<TopicPartition, WatermarkOffsets> watermarks)
+    public IReadOnlyList<TopicPartitionOffset> PrepareReplay(
+        string sourceId,
+        IReadOnlyList<OrderLogPartition> partitions)
     {
         ArgumentException.ThrowIfNullOrEmpty(sourceId);
-        ArgumentNullException.ThrowIfNull(watermarks);
+        ArgumentNullException.ThrowIfNull(partitions);
+        if (partitions.Count > TradeIdentity.MaxPartitions)
+            throw new InvalidOperationException(
+                $"The order log has {partitions.Count} partitions; at most {TradeIdentity.MaxPartitions} are supported.");
 
-        if (_sourceVerified)
-        {
-            // Verification not required (or already done): matching may be running, so the books
-            // must not be touched any more. Only remember which log later snapshots belong to.
-            _snapshotSourceId = sourceId;
-            return;
-        }
-
-        if (_startGate.IsSet) return; // input already completed: the engine is shutting down
-
-        // Matching threads are still parked on the gate, so the books can be touched here.
-
-        if (_snapshotSourceId.Length > 0 && _snapshotSourceId != sourceId)
+        // Without required verification matching may already be running, so the books must not be
+        // touched. Otherwise the matching threads are still parked on the gate.
+        if (!_sourceVerified && _snapshotSourceId.Length > 0 && _snapshotSourceId != sourceId)
         {
             _logger.LogSnapshotStale(_snapshotSourceId, sourceId);
             _snapshotStore.Quarantine();
             ClearRestoredState();
         }
-        else
+
+        var start = new List<TopicPartitionOffset>(partitions.Count);
+        var missingSnapshot = _enableSnapshot && !_snapshotRestored &&
+                              partitions.Any(p => p.Committed is not null || p.Low > 0);
+        if (missingSnapshot) ApplyMissingSnapshotPolicy(partitions);
+
+        foreach (var log in partitions)
         {
-            foreach (var (partition, offset) in LoadedSnapshotOffsets)
-            {
-                var (low, high) = (watermarks(partition).Low.Value, watermarks(partition).High.Value);
-                var replayFrom = offset + 1;
-                if (replayFrom < low || replayFrom > high)
-                    throw new InvalidOperationException(
-                        $"Snapshot expects to replay {partition} from offset {replayFrom}, but the log " +
-                        $"holds [{low}, {high}). Orders are missing. Restore the log, or delete " +
-                        $"'{_snapshotStore.Path}' to start with empty books.");
-            }
+            long from;
+            if (LoadedSnapshotOffsets.TryGetValue(log.Partition, out var restored))
+                from = restored + 1;
+            else if (missingSnapshot && _options.MissingSnapshot == MissingSnapshotPolicy.Replay)
+                from = 0;
+            else
+                from = _snapshotRestored ? log.Committed ?? 0 : CommittedOrOldest(in log);
+
+            if (from < log.Low || from > log.High)
+                throw new InvalidOperationException(
+                    $"{log.Partition} must be read from offset {from}, but the log holds " +
+                    $"[{log.Low}, {log.High}). Orders are missing. Restore the log, or delete " +
+                    $"'{_snapshotStore.Path}' and set Engine:MissingSnapshot=StartEmpty to continue " +
+                    "with empty books.");
+
+            start.Add(new TopicPartitionOffset(log.Partition, from));
         }
 
+        // Threads that match without verification may already read these two.
+        Volatile.Write(ref _logId, CreateLogId(sourceId));
         _snapshotSourceId = sourceId;
         _sourceVerified = true;
         _startGate.Set();
+        return start;
     }
 
-    public bool TryEnqueueOrder(OrderEnvelope envelope)
+    /// <summary>Used when the books start empty, so an unusable committed offset does no further harm.</summary>
+    private static long CommittedOrOldest(in OrderLogPartition log)
+        => log.Committed is { } committed && committed >= log.Low && committed <= log.High ? committed : log.Low;
+
+    private void ApplyMissingSnapshotPolicy(IReadOnlyList<OrderLogPartition> partitions)
     {
-        var shard = _shards[ShardIndexFor(in envelope)];
-        if (!shard.Channel.Writer.TryWrite(envelope)) return false;
-
-        shard.Signal.Set();
-        return true;
+        switch (_options.MissingSnapshot)
+        {
+            case MissingSnapshotPolicy.StartEmpty:
+                _logger.LogSnapshotMissingStartEmpty(_snapshotStore.Path);
+                break;
+            case MissingSnapshotPolicy.Replay when partitions.All(p => p.Low == 0):
+                _logger.LogSnapshotMissingReplay(_snapshotStore.Path, partitions.Sum(p => p.High));
+                break;
+            case MissingSnapshotPolicy.Replay:
+                throw new InvalidOperationException(
+                    "Engine:MissingSnapshot=Replay needs the complete order log, but its oldest orders have " +
+                    "been deleted. Restore a snapshot, or set Engine:MissingSnapshot=StartEmpty to accept " +
+                    "that resting orders are lost.");
+            default:
+                throw new InvalidOperationException(
+                    $"Orders were processed before, but there is no usable snapshot at '{_snapshotStore.Path}', " +
+                    "so the resting orders are unknown. Restore the snapshot, or decide once with " +
+                    "Engine:MissingSnapshot: 'Replay' rebuilds the books from the first order in the log, " +
+                    "'StartEmpty' accepts that all resting orders are lost.");
+        }
     }
+
+    /// <summary>Never 0, which marks trades without a log position.</summary>
+    private static long CreateLogId(string sourceId)
+        => BinaryPrimitives.ReadInt64LittleEndian(SHA256.HashData(Encoding.UTF8.GetBytes(sourceId))) | 1;
+
+    /// <summary>Returns false when the queue is full or the engine no longer accepts orders.</summary>
+    public bool TryEnqueueOrder(in OrderEnvelope envelope)
+        => _shards[ShardIndexFor(in envelope)].Queue.TryEnqueue(in envelope);
 
     public bool EnqueueOrder(Order order) => TryEnqueueOrder(new OrderEnvelope(order));
 
-    public async ValueTask EnqueueOrderAsync(OrderEnvelope envelope, CancellationToken token = default)
-    {
-        var shard = _shards[ShardIndexFor(in envelope)];
-        await shard.Channel.Writer.WriteAsync(envelope, token).ConfigureAwait(false);
-        shard.Signal.Set();
-    }
+    public ValueTask EnqueueOrderAsync(OrderEnvelope envelope, CancellationToken token = default)
+        => _shards[ShardIndexFor(in envelope)].Queue.EnqueueAsync(envelope, token);
 
     public ValueTask EnqueueOrderAsync(Order order, CancellationToken token = default)
         => EnqueueOrderAsync(new OrderEnvelope(order), token);
@@ -254,12 +320,7 @@ public sealed class EngineWorker : BackgroundService
     /// <summary>Called by KafkaWorker on shutdown so the matching loops can drain to completion.</summary>
     public void CompleteInput()
     {
-        foreach (var shard in _shards)
-        {
-            shard.Channel.Writer.TryComplete();
-            shard.Signal.Set();
-        }
-
+        foreach (var shard in _shards) shard.Queue.Complete();
         _startGate.Set();
     }
 
@@ -276,8 +337,9 @@ public sealed class EngineWorker : BackgroundService
         // A thread that is still running would fault on a disposed wait handle.
         if (allStopped)
         {
-            foreach (var shard in _shards) shard.Signal.Dispose();
+            foreach (var shard in _shards) shard.Queue.Dispose();
             _startGate.Dispose();
+            _snapshotStore.Dispose();
         }
 
         base.Dispose();
@@ -301,7 +363,7 @@ public sealed class EngineWorker : BackgroundService
     }
 
     /// <summary>Stores every offset whose contiguous prefix has been fully delivery-confirmed.</summary>
-    public void DrainDeliveryWatermarks(IConsumer<Ignore, byte[]> consumer, ILogger logger)
+    public void DrainDeliveryWatermarks<TKey, TValue>(IConsumer<TKey, TValue> consumer, ILogger logger)
         => _watermarkTracker.DrainTo(consumer, logger, _enableSnapshot);
 
     public override Task StopAsync(CancellationToken cancellationToken)
@@ -366,20 +428,22 @@ public sealed class EngineWorker : BackgroundService
                 return;
             }
 
-            var reader = shard.Channel.Reader;
+            var queue = shard.Queue;
             var spinner = new SpinWait();
 
             while (true)
             {
-                if (reader.TryRead(out var envelope))
+                ref readonly var envelope = ref queue.Peek();
+                if (!Unsafe.IsNullRef(in envelope))
                 {
                     spinner.Reset();
                     ProcessEnvelope(in envelope, shard);
+                    queue.Release();
                     continue;
                 }
 
-                // Exit only once KafkaWorker/StopAsync completed input and drained the channel.
-                if (reader.Completion.IsCompleted) break;
+                // Exit only once KafkaWorker/StopAsync completed the input and it was drained.
+                if (queue.IsDrained) break;
 
                 if (spinner.Count < 64)
                 {
@@ -387,21 +451,9 @@ public sealed class EngineWorker : BackgroundService
                     continue;
                 }
 
-                shard.Signal.Reset();
-                if (reader.TryRead(out envelope))
-                {
-                    spinner.Reset();
-                    ProcessEnvelope(in envelope, shard);
-                    continue;
-                }
-
-                if (reader.Completion.IsCompleted) break;
-
                 // Idle is where the time-based snapshot cadence is honoured at low order rates.
                 SnapshotIfDue(shard);
-
-                // No token: CompleteInput() sets the signal and wakes this thread immediately.
-                shard.Signal.Wait(10);
+                queue.Park(10);
             }
         }
         catch (Exception ex)
@@ -421,14 +473,34 @@ public sealed class EngineWorker : BackgroundService
         }
     }
 
-    private static void RejectQueued(MatchingShard shard, string reason)
+    private void RejectQueued(MatchingShard shard, string reason)
     {
-        while (shard.Channel.Reader.TryRead(out var envelope))
-            envelope.OnProcessed?.Invoke(new OrderAck(
-                envelope.Order?.Id ?? envelope.CancelOrderId,
-                false,
-                (int)OrderResult.Rejected_InvalidOrder,
-                reason));
+        // After a fault the first envelope is the one that failed; its caller is waiting as well.
+        while (!shard.Queue.IsDrained)
+        {
+            ref readonly var envelope = ref shard.Queue.Peek();
+            if (Unsafe.IsNullRef(in envelope))
+            {
+                Thread.Yield(); // a producer has reserved the slot and is about to publish it
+                continue;
+            }
+
+            // An order from the log is not lost: it is processed after the restart.
+            var isLogged = envelope.Ticket.Window is { Partition: >= 0 };
+            if (envelope.WantsAck)
+                Acknowledge(in envelope, new OrderAck(
+                    envelope.Order?.Id ?? envelope.CancelOrderId,
+                    false,
+                    isLogged ? OrderAck.OutcomeUnknown : (int)OrderResult.Rejected_InvalidOrder,
+                    reason));
+            shard.Queue.Release();
+        }
+    }
+
+    private void Acknowledge(in OrderEnvelope envelope, in OrderAck ack)
+    {
+        envelope.OnProcessed?.Invoke(ack);
+        if (envelope.CorrelationId != 0) AckRouter?.Route(envelope.CorrelationId, in ack);
     }
 
     private void Shutdown(MatchingShard shard, bool faulted)
@@ -500,7 +572,7 @@ public sealed class EngineWorker : BackgroundService
 
         if (_shardCount > 1 && cancelSymbol is null)
         {
-            envelope.OnProcessed?.Invoke(new OrderAck(
+            Acknowledge(in envelope, new OrderAck(
                 envelope.CancelOrderId,
                 false,
                 (int)OrderResult.Rejected_InvalidOrder,
@@ -509,7 +581,7 @@ public sealed class EngineWorker : BackgroundService
         }
 
         var cancelled = CancelOrder(envelope.CancelOrderId, envelope.CancelAccountId, cancelSymbol, shard);
-        envelope.OnProcessed?.Invoke(new OrderAck(
+        Acknowledge(in envelope, new OrderAck(
             envelope.CancelOrderId,
             cancelled,
             cancelled ? 0 : (int)OrderResult.Rejected_InvalidOrder,
@@ -529,9 +601,9 @@ public sealed class EngineWorker : BackgroundService
         if (!shard.Instruments.TryGetValue(symbol, out var instrument))
         {
             shard.OrdersRejectedByBook++;
-            envelope.OnProcessed?.Invoke(new OrderAck(
-                order.Id, false, (int)OrderResult.Rejected_InvalidOrder,
-                $"Unknown symbol '{symbol}'"));
+            if (envelope.WantsAck)
+                Acknowledge(in envelope, new OrderAck(
+                    order.Id, false, (int)OrderResult.Rejected_InvalidOrder, $"Unknown symbol '{symbol}'"));
             return;
         }
 
@@ -540,8 +612,9 @@ public sealed class EngineWorker : BackgroundService
         if (riskStatus != RiskCheckResult.Passed)
         {
             shard.OrdersRejectedByRisk++;
-            envelope.OnProcessed?.Invoke(new OrderAck(
-                order.Id, false, OrderAck.RiskRejectReasonBase + (int)riskStatus, riskStatus.ToString()));
+            if (envelope.WantsAck)
+                Acknowledge(in envelope, new OrderAck(
+                    order.Id, false, OrderAck.RiskRejectReasonBase + (int)riskStatus, riskStatus.ToString()));
             return;
         }
 
@@ -549,30 +622,54 @@ public sealed class EngineWorker : BackgroundService
         shard.CurrentSymbol = symbol;
         shard.CurrentPartitionKey = instrument.PartitionKey;
         shard.CurrentTicket = ticket;
+        shard.CurrentFills = 0;
+        shard.CurrentFilledQuantity = 0;
+        shard.CurrentSelfTradeCancels = null;
 
-        var result = instrument.Book.ProcessOrder(order, shard.OnTrade, DateTime.UtcNow.Ticks);
+        var result = instrument.Book.ProcessOrder(
+            order, shard.OnTrade, DateTime.UtcNow.Ticks, shard.OnSelfTradeCancel);
 
-        envelope.OnProcessed?.Invoke(new OrderAck(
+        var accepted = result is OrderResult.Success or OrderResult.PartiallyFilled_PoolExhausted;
+        if (!accepted) shard.OrdersRejectedByBook++;
+        if (!envelope.WantsAck) return;
+
+        var rests = result == OrderResult.Success && order.ExecutionType == OrderExecutionType.Limit;
+        Acknowledge(in envelope, new OrderAck(
             order.Id,
-            result is OrderResult.Success or OrderResult.PartiallyFilled_PoolExhausted,
+            accepted,
             (int)result,
-            result == OrderResult.Success ? "" : result.ToString()));
-
-        if (result is not (OrderResult.Success or OrderResult.PartiallyFilled_PoolExhausted))
-            shard.OrdersRejectedByBook++;
+            result == OrderResult.Success ? "" : result.ToString(),
+            shard.CurrentFilledQuantity,
+            rests ? order.RemainingQuantity - shard.CurrentFilledQuantity : 0,
+            shard.CurrentSelfTradeCancels));
     }
 
     private void PublishTrade(MatchingShard shard, in Trade trade)
     {
         shard.TradesMatched++;
-        var tradeId = _tradeIdGenerator?.NextId()
-                      ?? (_shardCount == 1
-                          ? ++_nextTradeId
-                          : Interlocked.Increment(ref _nextTradeId));
+        shard.CurrentFilledQuantity += trade.Quantity;
+        var ticket = shard.CurrentTicket;
+
+        // An order from the log always produces the same trade IDs, however often a crash makes the
+        // engine process it again. That is what lets consumers drop the repeats.
+        long tradeId, logId;
+        if (ticket.Offset >= 0)
+        {
+            tradeId = TradeIdentity.Create(ticket.Window!.Partition, ticket.Offset, shard.CurrentFills++);
+            logId = Volatile.Read(ref _logId);
+        }
+        else
+        {
+            tradeId = _tradeIdGenerator?.NextId() ?? Interlocked.Increment(ref _nextTradeId);
+            logId = 0;
+        }
 
         // Reuse is safe: Produce serializes the message before it returns.
         var tradeProto = shard.ReusableTradeProto;
         tradeProto.Id = tradeId;
+        tradeProto.LogId = logId;
+        tradeProto.MakerAccountId = trade.MakerAccountId;
+        tradeProto.TakerAccountId = trade.TakerAccountId;
         tradeProto.MakerOrderId = trade.MakerOrderId;
         tradeProto.TakerOrderId = trade.TakerOrderId;
         tradeProto.Price = trade.Price;
@@ -590,17 +687,16 @@ public sealed class EngineWorker : BackgroundService
         }
         else
         {
-            message.Headers = null;
+            message.Headers = NoHeaders;
         }
 
-        var ticket = shard.CurrentTicket;
         ticket.AddPendingTrade();
         var callbackSlot = _callbackPool.RentOrFallback(ticket.Window, ticket.Seq, ticket.Generation);
 
         while (true)
             try
             {
-                _tradeProducer.Produce(TradesTopic, message, callbackSlot.Handler);
+                _tradeProducer.Produce(TradesPartition, message, callbackSlot.Handler);
                 return;
             }
             catch (ProduceException<long, TradeExecuted> ex)
@@ -708,6 +804,7 @@ public sealed class EngineWorker : BackgroundService
             if (!_snapshotStore.TryLoad(BookFor, out var sourceId, out var offsets)) return;
 
             _snapshotSourceId = sourceId;
+            _snapshotRestored = true;
             LoadedSnapshotOffsets = offsets;
             _watermarkTracker.RecordSnapshotOffsets(offsets);
             _logger.LogSnapshotRestored(
@@ -742,23 +839,23 @@ public sealed class EngineWorker : BackgroundService
                 instrument.Book.Clear();
 
         _snapshotSourceId = "";
+        _snapshotRestored = false;
         LoadedSnapshotOffsets = new Dictionary<TopicPartition, long>();
         _watermarkTracker.Reset();
     }
 
+    /// <summary>
+    ///     Price the risk limits are measured against. For priced orders it is the last trade: the
+    ///     best quote would let anyone block other traders with a one-unit order far away from the
+    ///     market. A market order executes at the best opposite quote, so that is its value.
+    /// </summary>
     private static long ResolveReferencePrice(in Order order, OrderBook book)
     {
-        var price = order.Side == OrderSide.Buy
-            ? book.GetBestAskPrice()
-            : book.GetBestBidPrice();
-
-        if (price != -1) return price;
-
-        price = order.Side == OrderSide.Buy
-            ? book.GetBestBidPrice()
-            : book.GetBestAskPrice();
-
-        if (price != -1) return price;
+        if (order.ExecutionType == OrderExecutionType.Market)
+        {
+            var opposite = order.Side == OrderSide.Buy ? book.GetBestAskPrice() : book.GetBestBidPrice();
+            if (opposite != -1) return opposite;
+        }
 
         return book.LastTradedPrice != -1 ? book.LastTradedPrice : order.Price;
     }
@@ -811,4 +908,19 @@ internal static partial class EngineLogExtensions
 
     [LoggerMessage(EventId = 110, Level = LogLevel.Warning, Message = "Could not pin matching core to CPU {Core}.")]
     public static partial void LogPinFailed(this ILogger logger, int core);
+
+    [LoggerMessage(EventId = 111, Level = LogLevel.Warning,
+        Message = "No usable snapshot at '{Path}': starting with empty books, resting orders are lost (Engine:MissingSnapshot=StartEmpty).")]
+    public static partial void LogSnapshotMissingStartEmpty(this ILogger logger, string path);
+
+    [LoggerMessage(EventId = 112, Level = LogLevel.Warning,
+        Message = "No usable snapshot at '{Path}': rebuilding the books from {Orders:N0} logged orders (Engine:MissingSnapshot=Replay).")]
+    public static partial void LogSnapshotMissingReplay(this ILogger logger, string path, long orders);
 }
+
+/// <summary>State of one partition of the order log when the engine starts.</summary>
+/// <param name="Partition">The partition.</param>
+/// <param name="Low">Oldest offset that still exists.</param>
+/// <param name="High">Offset the next order will get.</param>
+/// <param name="Committed">Next offset to process according to the consumer group, if it ever committed.</param>
+public readonly record struct OrderLogPartition(TopicPartition Partition, long Low, long High, long? Committed = null);

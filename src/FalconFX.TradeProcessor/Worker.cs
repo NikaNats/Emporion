@@ -39,10 +39,13 @@ public sealed class Worker : BackgroundService
         "tradeprocessor.ticker.updates", "updates", "Total ticker updates published to Redis");
 
     private readonly IConfiguration _config;
-    private readonly IConsumer<Ignore, byte[]> _consumer;
+    private readonly IConsumer<Ignore, TradeMessage> _consumer;
 
     // O(partitions) watermark instead of an unbounded per-message queue.
     private readonly ConcurrentDictionary<TopicPartition, long> _committedOffsets = new();
+
+    // Last value handed to the client (owned by the consume loop, then by shutdown).
+    private readonly Dictionary<TopicPartition, long> _storedOffsets = [];
     private readonly ILogger<Worker> _logger;
     private readonly IConnectionMultiplexer _redis;
     private readonly Channel<(string Symbol, long Price)> _redisChannel;
@@ -55,7 +58,7 @@ public sealed class Worker : BackgroundService
     public Worker(
         ILogger<Worker> logger,
         IServiceProvider serviceProvider,
-        IConsumer<Ignore, byte[]> consumer,
+        IConsumer<Ignore, TradeMessage> consumer,
         IConnectionMultiplexer redis,
         IConfiguration config)
     {
@@ -124,6 +127,10 @@ public sealed class Worker : BackgroundService
         {
             _consumer.Commit();
         }
+        catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_NoOffset)
+        {
+            // Everything was already committed.
+        }
         catch (Exception ex)
         {
             _logger.LogKafkaCommitError($"Final commit failed: {ex.Message}");
@@ -158,7 +165,10 @@ public sealed class Worker : BackgroundService
                                                  "Quantity" bigint NOT NULL,
                                                  "Symbol" text NOT NULL,
                                                  "Timestamp" bigint NOT NULL,
-                                                 "InsertedAt" timestamp with time zone NOT NULL
+                                                 "InsertedAt" timestamp with time zone NOT NULL,
+                                                 "LogId" bigint NOT NULL DEFAULT 0,
+                                                 "MakerAccountId" bigint NOT NULL DEFAULT 0,
+                                                 "TakerAccountId" bigint NOT NULL DEFAULT 0
                                              );
                                              -- Legacy volume upgrade MUST run before the unique
                                              -- index, otherwise old volumes without TradeId fail.
@@ -185,7 +195,18 @@ public sealed class Worker : BackgroundService
                                                  END IF;
                                              END $upgrade$;
 
-                                             CREATE UNIQUE INDEX IF NOT EXISTS "IX_Trades_TradeId" ON "Trades" ("TradeId");
+                                             -- A constant default does not rewrite the table. Rows from
+                                             -- before log positions were used belong to log 0.
+                                             ALTER TABLE "Trades"
+                                                 ADD COLUMN IF NOT EXISTS "LogId" bigint NOT NULL DEFAULT 0,
+                                                 ADD COLUMN IF NOT EXISTS "MakerAccountId" bigint NOT NULL DEFAULT 0,
+                                                 ADD COLUMN IF NOT EXISTS "TakerAccountId" bigint NOT NULL DEFAULT 0;
+
+                                             -- Trade IDs are positions in an order log, so they repeat when the
+                                             -- topic is recreated: the old index on TradeId alone would then
+                                             -- reject real trades.
+                                             CREATE UNIQUE INDEX IF NOT EXISTS "IX_Trades_LogId_TradeId" ON "Trades" ("LogId", "TradeId");
+                                             DROP INDEX IF EXISTS "IX_Trades_TradeId";
                                              CREATE INDEX IF NOT EXISTS "IX_Trades_Symbol_Timestamp" ON "Trades" ("Symbol", "Timestamp");
                                              CREATE INDEX IF NOT EXISTS "IX_Trades_Timestamp" ON "Trades" ("Timestamp");
                                              """, stoppingToken).ConfigureAwait(false);
@@ -217,7 +238,7 @@ public sealed class Worker : BackgroundService
                 {
                     var result = _consumer.Consume(TimeSpan.FromMilliseconds(10));
 
-                    while (result?.Message?.Value is not null && !token.IsCancellationRequested)
+                    while (result?.Message is not null && !token.IsCancellationRequested)
                     {
                         // Redis publication happens only after the PostgreSQL commit (see
                         // PersistBatchWithRetryAsync) so clients never see phantom tickers.
@@ -243,38 +264,49 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    private TradeWorkItem ToWorkItem(ConsumeResult<Ignore, byte[]> result)
+    private TradeWorkItem ToWorkItem(ConsumeResult<Ignore, TradeMessage> result)
     {
-        try
+        var trade = result.Message.Value;
+        if (trade.IsMalformed)
         {
-            var trade = TradeExecuted.Parser.ParseFrom(result.Message.Value);
-            return new TradeWorkItem(
-                TradeBatchRow.FromProto(trade),
-                result.TopicPartitionOffset,
-                KafkaTracing.Extract(result.Message.Headers));
-        }
-        catch (Google.Protobuf.InvalidProtocolBufferException ex)
-        {
-            _logger.LogKafkaConsumeWarning($"Discarding unparsable trade: {ex.Message}");
+            _logger.LogKafkaConsumeWarning($"Discarding unparsable trade at {result.TopicPartitionOffset}");
 
             // The skip travels through the batch channel so its offset is released only after
             // every earlier trade has been committed.
             return TradeWorkItem.Skip(result.TopicPartitionOffset);
         }
+
+        return new TradeWorkItem(
+            TradeBatchRow.FromMessage(in trade),
+            result.TopicPartitionOffset,
+            KafkaTracing.Extract(result.Message.Headers));
     }
 
     private void DrainAndStoreOffsets()
     {
         foreach (var (partition, offset) in _committedOffsets)
+        {
+            if (_storedOffsets.TryGetValue(partition, out var stored) && stored == offset) continue;
+
             try
             {
                 // StoreOffset expects the next offset to read (offset + 1)
                 _consumer.StoreOffset(new TopicPartitionOffset(partition, offset + 1));
+                _storedOffsets[partition] = offset;
+            }
+            catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_State)
+            {
+                // Another instance owns the partition now and may be further ahead. It repeats at most
+                // the batch that was in flight here, and the unique index drops those trades.
+                _committedOffsets.TryRemove(KeyValuePair.Create(partition, offset));
+                _storedOffsets.Remove(partition);
+                _logger.LogPartitionReleased(partition);
             }
             catch (Exception ex)
             {
                 _logger.LogKafkaCommitError(ex.Message);
             }
+        }
     }
 
     private async Task DbBatchWriterLoopAsync(
@@ -393,13 +425,17 @@ public sealed class Worker : BackgroundService
                 await using var conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
                 await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
                 var recordCount = 0;
+                int insertedCount;
 
                 // Staging table enables idempotent deduplication while preserving binary COPY speed.
                 await using (var createTemp = new NpgsqlCommand("""
                                                                CREATE TEMP TABLE IF NOT EXISTS "_TradesStaging" (
+                                                                   "LogId" bigint NOT NULL,
                                                                    "TradeId" bigint NOT NULL,
                                                                    "MakerOrderId" bigint NOT NULL,
                                                                    "TakerOrderId" bigint NOT NULL,
+                                                                   "MakerAccountId" bigint NOT NULL,
+                                                                   "TakerAccountId" bigint NOT NULL,
                                                                    "Price" bigint NOT NULL,
                                                                    "Quantity" bigint NOT NULL,
                                                                    "Symbol" text NOT NULL,
@@ -411,7 +447,7 @@ public sealed class Worker : BackgroundService
                 }
 
                 await using (var writer = await conn.BeginBinaryImportAsync("""
-                                                                            COPY "_TradesStaging" ("TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp")
+                                                                            COPY "_TradesStaging" ("LogId", "TradeId", "MakerOrderId", "TakerOrderId", "MakerAccountId", "TakerAccountId", "Price", "Quantity", "Symbol", "Timestamp")
                                                                             FROM STDIN (FORMAT BINARY)
                                                                             """, ct).ConfigureAwait(false))
                 {
@@ -429,9 +465,12 @@ public sealed class Worker : BackgroundService
                         // Synchronous writes target Npgsql's internal binary buffer; only the
                         // final flush is async. This removes ~80k state machines per batch.
                         writer.StartRow();
+                        writer.Write(r.LogId, NpgsqlDbType.Bigint);
                         writer.Write(r.TradeId, NpgsqlDbType.Bigint);
                         writer.Write(r.MakerOrderId, NpgsqlDbType.Bigint);
                         writer.Write(r.TakerOrderId, NpgsqlDbType.Bigint);
+                        writer.Write(r.MakerAccountId, NpgsqlDbType.Bigint);
+                        writer.Write(r.TakerAccountId, NpgsqlDbType.Bigint);
                         writer.Write(r.Price, NpgsqlDbType.Bigint);
                         writer.Write(r.Quantity, NpgsqlDbType.Bigint);
                         writer.Write(r.Symbol, NpgsqlDbType.Text);
@@ -446,23 +485,25 @@ public sealed class Worker : BackgroundService
                 // clock_timestamp() stamps the commit-side wall-clock on the database server,
                 // making InsertedAt - Timestamp a true end-to-disk latency metric.
                 await using (var mergeCmd = new NpgsqlCommand("""
-                                                              INSERT INTO "Trades" ("TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp", "InsertedAt")
-                                                              SELECT "TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp", clock_timestamp()
+                                                              INSERT INTO "Trades" ("LogId", "TradeId", "MakerOrderId", "TakerOrderId", "MakerAccountId", "TakerAccountId", "Price", "Quantity", "Symbol", "Timestamp", "InsertedAt")
+                                                              SELECT "LogId", "TradeId", "MakerOrderId", "TakerOrderId", "MakerAccountId", "TakerAccountId", "Price", "Quantity", "Symbol", "Timestamp", clock_timestamp()
                                                               FROM "_TradesStaging"
-                                                              ON CONFLICT ("TradeId") DO NOTHING;
+                                                              ON CONFLICT ("LogId", "TradeId") DO NOTHING;
                                                               """, conn, tx))
                 {
-                    await mergeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    insertedCount = await mergeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 }
 
                 await tx.CommitAsync(ct).ConfigureAwait(false);
                 sw.Stop();
 
                 // Publish to Redis ONLY after PostgreSQL durably committed the batch.
+                // A batch that is a pure repeat (the engine replays after a crash) holds old prices.
                 _latestPrices.Clear();
-                foreach (var item in batch)
-                    if (item.Record is { } committed)
-                        _latestPrices[committed.Symbol] = committed.Price;
+                if (insertedCount > 0)
+                    foreach (var item in batch)
+                        if (item.Record is { } committed)
+                            _latestPrices[committed.Symbol] = committed.Price;
 
                 foreach (var (symbol, price) in _latestPrices)
                     _redisChannel.Writer.TryWrite((symbol, price));
@@ -472,8 +513,8 @@ public sealed class Worker : BackgroundService
                 foreach (var (tp, offset) in partitionOffsets)
                     MarkOffsetCommitted(new TopicPartitionOffset(tp, offset));
 
-                TradesPersisted.Add(recordCount);
-                _logger.LogBatchSaved(recordCount, sw.ElapsedMilliseconds);
+                TradesPersisted.Add(insertedCount);
+                _logger.LogBatchSaved(insertedCount, recordCount - insertedCount, sw.ElapsedMilliseconds);
                 return;
             }
             // Only transient infrastructure failures are retried; permanent SQL/schema
@@ -572,6 +613,10 @@ internal static partial class TradeProcessorLogExtensions
     public static partial void LogKafkaCommitError(this ILogger logger, string message);
 
     [LoggerMessage(EventId = 305, Level = LogLevel.Information,
-        Message = "Saved {Count:N0} trades to database in {Time}ms")]
-    public static partial void LogBatchSaved(this ILogger logger, int count, long time);
+        Message = "Saved {Count:N0} trades to database in {Time}ms ({Repeats:N0} repeats dropped)")]
+    public static partial void LogBatchSaved(this ILogger logger, int count, int repeats, long time);
+
+    [LoggerMessage(EventId = 306, Level = LogLevel.Information,
+        Message = "{Partition} is now processed by another instance")]
+    public static partial void LogPartitionReleased(this ILogger logger, TopicPartition partition);
 }

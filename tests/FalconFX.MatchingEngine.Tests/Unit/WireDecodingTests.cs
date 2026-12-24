@@ -1,0 +1,143 @@
+using FalconFX.Protos;
+using FluentAssertions;
+using Google.Protobuf;
+
+namespace FalconFX.MatchingEngine.Tests.Unit;
+
+/// <summary>The hand-written decoders must agree with the official parser.</summary>
+public class WireDecodingTests
+{
+    private static readonly SymbolCache Symbols = new(["EURUSD", "GBPUSD"]);
+
+    private static long AnyLong(Random random) => random.Next(4) switch
+    {
+        0 => 0,
+        1 => random.Next(200),
+        2 => random.NextInt64(),
+        _ => -random.NextInt64()
+    };
+
+    private static string AnySymbol(Random random)
+        => random.Next(4) switch { 0 => "", 1 => "EURUSD", 2 => "ლარი", _ => "S" + random.Next(1000) };
+
+    private static SubmitOrderRequest RandomOrder(Random random) => new()
+    {
+        Id = AnyLong(random), Side = (int)AnyLong(random), Price = AnyLong(random), Quantity = AnyLong(random),
+        Symbol = AnySymbol(random), AccountId = AnyLong(random), Action = (OrderAction)random.Next(-1, 4),
+        OrderType = (OrderType)random.Next(-1, 5), CorrelationId = (ulong)AnyLong(random)
+    };
+
+    private static TradeExecuted RandomTrade(Random random) => new()
+    {
+        Id = AnyLong(random), MakerOrderId = AnyLong(random), TakerOrderId = AnyLong(random),
+        Price = AnyLong(random), Quantity = AnyLong(random), Timestamp = AnyLong(random),
+        Symbol = AnySymbol(random), LogId = AnyLong(random),
+        MakerAccountId = AnyLong(random), TakerAccountId = AnyLong(random)
+    };
+
+    private static void ShouldMatch(SubmitOrderRequest expected, OrderMessage actual)
+        => (actual.Id, actual.Side, actual.Price, actual.Quantity, actual.Symbol, actual.AccountId, actual.Action,
+                actual.OrderType, (ulong)actual.CorrelationId, actual.IsMalformed)
+            .Should().Be((expected.Id, expected.Side, expected.Price, expected.Quantity, expected.Symbol,
+                expected.AccountId, expected.Action, expected.OrderType, expected.CorrelationId, false));
+
+    [Fact]
+    public void Orders_ShouldDecodeLikeTheOfficialParser()
+    {
+        var random = new Random(1);
+        for (var i = 0; i < 20_000; i++)
+        {
+            var order = RandomOrder(random);
+            ShouldMatch(order, OrderMessage.Decode(order.ToByteArray(), Symbols));
+        }
+    }
+
+    [Fact]
+    public void Trades_ShouldDecodeLikeTheOfficialParser()
+    {
+        var random = new Random(2);
+        for (var i = 0; i < 20_000; i++)
+        {
+            var expected = RandomTrade(random);
+            var actual = TradeMessage.Decode(expected.ToByteArray(), Symbols);
+
+            (actual.Id, actual.LogId, actual.MakerOrderId, actual.TakerOrderId, actual.MakerAccountId,
+                    actual.TakerAccountId, actual.Price, actual.Quantity, actual.Timestamp, actual.Symbol)
+                .Should().Be((expected.Id, expected.LogId, expected.MakerOrderId, expected.TakerOrderId,
+                    expected.MakerAccountId, expected.TakerAccountId, expected.Price, expected.Quantity,
+                    expected.Timestamp, expected.Symbol));
+        }
+    }
+
+    [Fact]
+    public void DamagedInput_ShouldBeRejectedOrReadLikeTheOfficialParser()
+    {
+        var random = new Random(3);
+        for (var i = 0; i < 100_000; i++)
+        {
+            var bytes = RandomOrder(random).ToByteArray();
+            if (random.Next(2) == 0) bytes = bytes[..random.Next(bytes.Length + 1)];
+            for (var flips = random.Next(4); flips > 0 && bytes.Length > 0; flips--)
+                bytes[random.Next(bytes.Length)] = (byte)random.Next(256);
+
+            var actual = OrderMessage.Decode(bytes, Symbols);
+
+            SubmitOrderRequest? expected = null;
+            try
+            {
+                expected = SubmitOrderRequest.Parser.ParseFrom(bytes);
+            }
+            catch (InvalidProtocolBufferException)
+            {
+            }
+
+            // Rejecting more is fine: the official parser also accepts field tags longer than 32 bits
+            // and groups, which no producer of this message writes.
+            if (actual.IsMalformed) continue;
+
+            Assert.True(expected is not null, "Accepted invalid input " + Convert.ToHexString(bytes));
+            ShouldMatch(expected, actual);
+        }
+    }
+
+    [Fact]
+    public void UnknownFields_ShouldBeSkipped()
+    {
+        var order = new SubmitOrderRequest { Id = 7, Side = 2, Price = 100, Quantity = 5, Symbol = "GBPUSD" };
+        byte[] unknown =
+        [
+            0xA0, 0x01, 0x96, 0x01, // field 20, varint
+            0xA9, 0x01, 1, 2, 3, 4, 5, 6, 7, 8, // field 21, fixed64
+            0xB2, 0x01, 0x03, 1, 2, 3, // field 22, bytes
+            0xBD, 0x01, 1, 2, 3, 4 // field 23, fixed32
+        ];
+
+        ShouldMatch(order, OrderMessage.Decode([.. unknown, .. order.ToByteArray(), .. unknown], Symbols));
+    }
+
+    [Fact]
+    public void KnownSymbols_ShouldDecodeWithoutAllocating()
+    {
+        var bytes = new SubmitOrderRequest { Id = 1, Side = 1, Price = 100, Quantity = 5, Symbol = "EURUSD" }.ToByteArray();
+        OrderMessage.Decode(bytes, Symbols);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 10_000; i++) OrderMessage.Decode(bytes, Symbols);
+
+        (GC.GetAllocatedBytesForCurrentThread() - before).Should().Be(0);
+    }
+
+    [Fact]
+    public void TradeIds_ShouldBeUniqueAndRefuseToOverflow()
+    {
+        TradeIdentity.Create(0, 0, 0).Should().Be(0);
+        new[]
+        {
+            TradeIdentity.Create(0, 0, 1), TradeIdentity.Create(0, 1, 0), TradeIdentity.Create(1, 0, 0),
+            TradeIdentity.Create(TradeIdentity.MaxPartitions - 1, TradeIdentity.MaxOffset, TradeIdentity.MaxFillsPerOrder - 1)
+        }.Should().OnlyHaveUniqueItems().And.OnlyContain(id => id > 0);
+
+        var overflow = () => TradeIdentity.Create(0, TradeIdentity.MaxOffset + 1, 0);
+        overflow.Should().Throw<InvalidOperationException>();
+    }
+}

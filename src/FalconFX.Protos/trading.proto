@@ -23,14 +23,16 @@ enum OrderType {
 
 // Optimized message structure (using int64 for scaled decimals to avoid floating point issues)
 message SubmitOrderRequest {
-  int64 id = 1;
+  int64 id = 1;          // Unique per account; a recently used ID is rejected as a duplicate
   int32 side = 2;        // 1 = Buy, 2 = Sell
-  int64 price = 3;       // Scaled Price (e.g., 105.50 -> 10550)
+  int64 price = 3;       // In the instrument's own price ticks (see InstrumentCatalog): EURUSD 90..110
   int64 quantity = 4;
   string symbol = 5;     // e.g. "EURUSD"
   int64 account_id = 6;  // Required for Self-Trade Prevention
   OrderAction action = 7;
   OrderType order_type = 8;
+  // Set by the engine's gRPC endpoint to route the acknowledgement; client values are overwritten.
+  fixed64 correlation_id = 9;
 }
 
 message OrderExecutionAck {
@@ -38,8 +40,14 @@ message OrderExecutionAck {
   bool accepted = 2;
   // 0 = accepted. 1-99 = OrderResult (order book / validation).
   // 100 + RiskCheckResult = rejected by pre-trade risk checks.
+  // 200 = the order log refused the order; it will not execute and may be sent again.
+  // 201 = the outcome is unknown; the order may still execute, so resend it only with the same id.
   int32 reject_reason = 3;
   string message = 4;
+  int64 filled_quantity = 5;   // Traded immediately, before this acknowledgement
+  int64 resting_quantity = 6;  // Left in the book; anything else was cancelled
+  // Resting orders of the same account that were cancelled to prevent a self-trade.
+  repeated int64 self_trade_cancelled_order_ids = 7;
 }
 
 message SubmitOrderResponse {
@@ -48,11 +56,16 @@ message SubmitOrderResponse {
 }
 
 message TradeExecuted {
-  int64 id = 1;         // Unique ID (Snowflake or simple counter)
+  // Position of the trade in the order log: orders partition (8 bits), offset (41), fill (14).
+  // Replaying an order produces the same id. Unique together with log_id.
+  int64 id = 1;
   int64 maker_order_id = 2;
   int64 taker_order_id = 3;
   int64 price = 4;      // Scaled price
   int64 quantity = 5;
-  int64 timestamp = 6;  // Ticks or Unix Epoch
+  int64 timestamp = 6;  // .NET UTC ticks
   string symbol = 7;    // e.g. "EURUSD"
+  sfixed64 log_id = 8;  // Identifies the orders topic, because offsets restart in a new topic
+  int64 maker_account_id = 9;
+  int64 taker_account_id = 10;
 }

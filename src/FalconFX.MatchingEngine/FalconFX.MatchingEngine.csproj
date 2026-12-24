@@ -5,6 +5,7 @@
 		<ServerGarbageCollection>true</ServerGarbageCollection>
 		<ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
 		<TieredPGO>true</TieredPGO>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<Nullable>enable</Nullable>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<UserSecretsId>dotnet-MatchingEngine-uuid</UserSecretsId>
@@ -14,6 +15,11 @@
 		<PackageReference Include="Aspire.Confluent.Kafka" />
 		<PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
 		<PackageReference Include="Grpc.AspNetCore" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="FalconFX.MatchingEngine.Tests" />
+		<InternalsVisibleTo Include="FalconFX.IntegrationTests" />
 	</ItemGroup>
 
 	<ItemGroup>

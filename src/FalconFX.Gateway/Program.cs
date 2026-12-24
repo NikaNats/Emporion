@@ -10,7 +10,9 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
 var authEnabled = builder.AddFalconJwtAuthentication();
-builder.AddFalconRateLimiting();
+// A connected browser holds its slot for as long as the page is open, and one office or mobile
+// network can share an address, so the concurrency limit is far higher than for plain requests.
+builder.AddFalconRateLimiting(maxConcurrentPerIp: 1_000);
 
 // 1. Add Redis Client
 if (string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("redis")))
@@ -29,6 +31,7 @@ builder.Services.AddSignalR()
     .AddMessagePackProtocol(); // binary for .NET/TS clients; JSON stays active for index.html
 
 // 3. Register Background Worker (Redis Listener)
+builder.Services.AddSingleton<LatestPrices>();
 builder.Services.AddHostedService<RedisSubscriber>();
 
 // 4. CORS Policy for Frontend / React / Web Clients
