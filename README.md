@@ -10,13 +10,13 @@
 
 A production-grade **High-Frequency Trading (HFT) Simulation** engine built on **.NET 11 / C# 15** and **Aspire 17**, demonstrating enterprise-level microservices architecture with low-latency performance optimizations for financial systems.
 
-The engine is a **deterministic state machine over the `orders` log**. After a crash it continues from its last snapshot and produces the same trades with the same IDs, so the trades topic can contain repeats but PostgreSQL stores every trade once. Offsets advance only across a contiguous prefix of orders whose trades were acknowledged by the broker, and only up to the last durable, SHA-256-checked OrderBook snapshot. Trades reach PostgreSQL before any ticker is published to Redis. `InsertedAt` is stamped by `clock_timestamp()` in the inserting statement, just before `COMMIT`, so the derived latency does not include the commit flush.
+The engine is a **deterministic state machine over the `orders` log**. After a crash it continues from its last snapshot and produces the same trades with the same IDs, so the trades topic can contain repeats but PostgreSQL stores every trade once. Offsets advance only across a contiguous prefix of orders whose trades were acknowledged by the broker, and only up to the last durable, SHA-256-checked OrderBook snapshot. Trades reach PostgreSQL before any ticker is published to Redis. `InsertedAt` is stamped by `clock_timestamp()` on the database server as each row is written, so the derived latency does not include the commit.
 
 Reading orders, matching them and writing the trades to Kafka allocates about 0.3 bytes per order. The engine calls librdkafka, the native library inside the Kafka client, directly and in batches, so no objects are created per message; tests cover both directions. Sampled traces are the exception, because their headers allocate. Delivery tickets live in a value-type ring buffer, callback handlers come from a pre-allocated pool, and order IDs are tracked in an open-addressed primitive map. gRPC streams are bounded and rate limited, and account IDs are bound to JWT claims.
 
 ## 🎯 Overview
 
-FalconFX simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the engine reads orders from Kafka, matches them and writes the trades back at **~1.0 million orders per second**; the order book takes **~35 ns per order** in a mixed-price BenchmarkDotNet run; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~0.94 s (~53,000 orders per second)**. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
+FalconFX simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the engine reads orders from Kafka, matches them and writes the trades back at **~1.0 million orders per second**; the order book takes **~35 ns per order** in a mixed-price BenchmarkDotNet run; TradeProcessor stores **~200,000 trades per second** in PostgreSQL; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~0.78 s (~64,000 orders per second)**. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
 
 The system employs zero-allocation matching algorithms, lock-free data structures, and event-driven architecture to maintain performance, durability, and observability.
 
@@ -115,7 +115,7 @@ sequenceDiagram
 
     activate TP
     TP->>TP: Batch (10,000 trades)
-    TP->>PG: Binary COPY + INSERT ... clock_timestamp()
+    TP->>PG: Binary COPY into "Trades" (staging table only for repeats)
     activate PG
     PG-->>TP: Commit
     deactivate PG
@@ -152,8 +152,8 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 ### 🔥 High Throughput Architecture
 
 - **Read-Ahead**: Consumers buffer up to 128 MB and 500,000 messages. With librdkafka's defaults, fetching pauses for a second at 100,000 messages, which capped the engine at about 167,000 orders per second.
-- **Batch Processing**: TradeProcessor accumulates up to 10,000 trades before a bulk database insert.
-- **PostgreSQL Binary COPY**: Uses low-level `BeginBinaryImportAsync` for bulk writes, bypassing EF Core overhead.
+- **Batch Processing**: TradeProcessor stores up to 10,000 trades per batch and up to three full batches at once. Under light load there is only one batch at a time, and a trade never waits for a batch to fill. Kafka offsets and tickers are released in the order the trades were read, whichever batch finishes first.
+- **PostgreSQL Binary COPY**: Batches are copied straight into the `Trades` table, without EF Core or a staging table. After a crash a batch can hold trades that are already stored: the unique index then rejects it as a whole, and it is stored again through a staging table that skips the repeats.
 - **Kafka Optimization**:
   - LZ4 compression for network efficiency.
   - Trades are produced with `Acks.All` and idempotence; the synthetic MarketMaker feed uses leader acknowledgment.
@@ -201,9 +201,10 @@ Medians of repeated runs, with the range in brackets. Measured 2026-12-24 on .NE
 | Metric | Value | Notes |
 |--------|-------|-------|
 | **Kafka to Kafka** | ~1,023,000 orders/sec (914,000–1,068,000) | 2,000,000 orders read, matched, 888,389 trades written |
-| **System E2E Throughput (L3)** | ~53,000 orders/sec (45,900–56,300) | 50,000-order burst through Kafka and PostgreSQL |
-| **E2E Elapsed Time / Order** | ~19 μs | Inverse throughput, **not** per-order latency |
-| **Trade → DB Latency (p50/p95/p99)** | 349 / 447 / 466 ms | Under the burst, so mostly queueing; excludes commit flush |
+| **Kafka to PostgreSQL** | ~201,000 trades/sec (198,000–215,000) | 2,000,000 trades stored by TradeProcessor; this limits the whole system under sustained load |
+| **System E2E Throughput (L3)** | ~64,000 orders/sec (54,600–68,200) | 50,000-order burst through Kafka and PostgreSQL |
+| **E2E Elapsed Time / Order** | ~16 μs | Inverse throughput, **not** per-order latency |
+| **Trade → DB Latency (p50/p95/p99)** | 187 / 256 / 261 ms | Under the burst, so mostly queueing; excludes the commit |
 | **Order Book (L1)** | ~35 ns/order, 0 B | BenchmarkDotNet, 1,000 mixed-price orders |
 | **Tick-to-Trade (L0)** | ~3.5 M orders/sec, p50 252 ns | Risk check + match in a book of 1,000,000 orders; percentiles of 1,000-order batch averages |
 | **Matching Engine Thread** | ~1.7–1.8 M orders/sec, 0 B | Fed from memory; excludes Kafka and protobuf |
@@ -213,7 +214,7 @@ Earlier versions of this table came from a laptop with an Intel Core i7-12700H, 
 
 ### Kafka to Kafka, before and after
 
-Same machine and data, five runs per version, alternating. **Before** is the previous version of `main`:
+Same machine and data, five runs per version, alternating. **Before** is commit `8101048`, **after** is `683c479`; the engine has not changed since:
 
 | | Before | After |
 |---|---:|---:|
@@ -221,6 +222,17 @@ Same machine and data, five runs per version, alternating. **Before** is the pre
 | Allocated per order | 178 B | 0.3 B |
 | Total GC pause | 83 ms | 0 ms (0–6) |
 | CPU time per order | 4.75 µs | 2.13 µs |
+
+### Kafka to PostgreSQL, before and after
+
+2,000,000 trades stored by the TradeProcessor service, five runs per version, alternating. **Before** is commit `683c479`:
+
+| | Before | After |
+|---|---:|---:|
+| Trades per second | 115,000 (109,900–117,600) | 200,900 (197,700–214,600) |
+| Peak memory of the service | 604 MB | 494 MB |
+
+The 50,000-order burst did not become faster: it holds only three batches of trades.
 
 ## 📦 Project Structure
 
@@ -232,6 +244,10 @@ FalconFX/
 │   │   ├── Extensions.cs           # OpenTelemetry + health endpoints
 │   │   ├── AuthExtensions.cs       # JWT config (fail-fast outside Development)
 │   │   ├── KafkaUtils.cs           # Broker readiness + topic creation/retry
+│   │   ├── KafkaLogReader.cs       # Batched, allocation-free reading
+│   │   ├── Librdkafka.cs           # Direct calls into the native Kafka library
+│   │   ├── KafkaHealthCheck.cs
+│   │   ├── RateLimitingExtensions.cs
 │   │   ├── KafkaSecurityExtensions.cs
 │   │   ├── KafkaPartitioning.cs    # Deterministic symbol → partition key
 │   │   ├── KafkaTracing.cs         # W3C traceparent over Kafka headers
@@ -284,7 +300,7 @@ FalconFX/
 
 #### 3. **TradeProcessor** (Persistence Layer)
 - Consumes trades from Kafka (`trades`).
-- Batch inserts up to 10,000 trades via PostgreSQL binary COPY with `clock_timestamp()` insert-time stamping.
+- Stores batches of up to 10,000 trades with PostgreSQL binary COPY, up to three at once; the database stamps the insert time.
 - Publishes Redis tickers and `market_updates` **only after** the database commit, with awaited operations and per-symbol coalescing.
 - Links sampled upstream traces into a batch consumer span.
 
@@ -306,8 +322,8 @@ FalconFX/
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/yourusername/FalconFX.git
-   cd FalconFX
+   git clone https://github.com/NikaNats/FalconFx.git
+   cd FalconFx
    ```
 
 2. **Launch the entire system**
@@ -409,7 +425,7 @@ Rules the design depends on:
 - A gRPC acknowledgement with reason 200 means the order was not accepted by the log. With 201 the outcome is unknown and the order may still execute: resend it **with the same order ID**.
 - gRPC orders and cancels need a symbol.
 
-**Upgrading from an earlier version:** stop every old TradeProcessor and engine first. The new TradeProcessor adds three columns and replaces the unique index on `TradeId` with one on (`LogId`, `TradeId`). Old snapshots are still read. Do not use `Replay` across the upgrade: older trades are stored with `LogId` 0 and would be inserted again.
+**Upgrading from an earlier version:** stop every old TradeProcessor and engine first. The new TradeProcessor adds three columns, gives `InsertedAt` a default and replaces the unique index on `TradeId` with one on (`LogId`, `TradeId`). Old snapshots are still read. Do not use `Replay` across the upgrade: older trades are stored with `LogId` 0 and would be inserted again.
 
 ### Engine Settings
 
@@ -437,7 +453,8 @@ Sharded mode is safe for concurrent matching: each `MatchingShard` owns its queu
 Optimize for database write performance:
 
 ```csharp
-private const int BatchSize = 10_000; // Trades per DB flush (Binary COPY)
+private const int BatchSize = 10_000;       // Trades per binary COPY
+private const int MaxBatchesInFlight = 3;   // Full batches stored at the same time
 ```
 
 ## 🧪 Testing
@@ -488,6 +505,7 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ Delivery watermark: contiguous advancement, fault gaps, snapshot caps, concurrent seal stress
 - ✅ gRPC acks including immediate client half-close, unknown/empty symbol rejection
 - ✅ Redis-after-commit, transient retry, per-symbol pooling/coalescing
+- ✅ Overlapping database batches: every trade stored once, offsets released in order, nothing lost when one batch fails
 - ✅ Primitive order map (collisions/backward-shift/churn), ring-buffer growth/wrap-around and FIFO advancement
 - ✅ gRPC abort with queued orders, late delivery callbacks, wrap-around ring growth with non-zero head, sharded-mode matching/drain cleanup
 - ✅ Identical trades after replay, missing-snapshot policy, acknowledged gRPC orders surviving the loss of engine state
@@ -503,15 +521,20 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 
 ### OpenTelemetry Metrics
 
-- `orders_processed` (Counter): Total orders consumed by MatchingEngine.
-- `trades_created` (Counter): Total trades executed.
+| Counter | Meaning |
+|---|---|
+| `orders_processed`, `trades_created` | Orders handled and trades executed by the engine |
+| `orders_rejected_risk`, `orders_rejected_book`, `orders_cancelled_self_trade` | Orders that did not trade, by reason |
+| `tradeprocessor.trades.persisted`, `tradeprocessor.ticker.updates` | Trades stored in PostgreSQL and tickers sent to Redis |
+| `gateway.updates.received`, `gateway.updates.broadcasted` | Updates read from Redis and pushed to browsers |
+| `marketmaker.orders.produced` | Synthetic orders sent |
 
 ### Custom Activities
 
-Distributed traces include custom spans for:
-- Order deserialization
-- Matching algorithm execution
-- Trade serialization and publishing
+Sampled orders are traced across Kafka through these custom spans:
+- `MarketMaker.ProduceOrder`
+- `MatchingEngine.Match`
+- `TradeProcessor.PersistBatch`, linked to up to 16 of the sampled trades it stores
 
 ### Aspire Dashboard Features
 
