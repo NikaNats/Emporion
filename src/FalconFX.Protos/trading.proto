@@ -8,6 +8,19 @@ package trading;
 service OrderService {
   // Bi-directional streaming gives each client real per-order execution/rejection feedback.
   rpc StreamOrders (stream SubmitOrderRequest) returns (stream OrderExecutionAck);
+
+  // The same with many orders per message, for clients that send a lot of them. Every order still gets
+  // an acknowledgement of its own, but acknowledgements are grouped independently of the request batches.
+  // A message may have up to 32 KB, which is several hundred orders.
+  rpc StreamOrderBatches (stream SubmitOrderBatch) returns (stream OrderExecutionAckBatch);
+}
+
+message SubmitOrderBatch {
+  repeated SubmitOrderRequest orders = 1;  // Executed in this sequence per symbol
+}
+
+message OrderExecutionAckBatch {
+  repeated OrderExecutionAck acks = 1;
 }
 
 enum OrderAction {

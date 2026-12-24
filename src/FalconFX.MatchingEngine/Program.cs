@@ -56,26 +56,22 @@ builder.Services.AddSingleton(sp => new KafkaTradePublisher(
     sp.GetRequiredService<ILogger<KafkaTradePublisher>>()));
 
 // 3. Orders from gRPC. No linger: requests in flight already form batches under load.
-builder.AddKafkaProducer<long, SubmitOrderRequest>(
-    "kafka",
-    settings =>
+builder.Services.AddSingleton<IOrderProducer>(sp => new KafkaOrderProducer(
+    new ProducerConfig
     {
-        settings.Config.LingerMs = 0;
-        settings.Config.Acks = Acks.All;
-        settings.Config.EnableIdempotence = true;
-        settings.Config.MessageTimeoutMs = 10_000; // then the client is told that the outcome is unknown
-        settings.Config.CompressionType = CompressionType.Lz4;
-        settings.Config.ApplyKafkaSecurity(builder.Configuration);
-    },
-    producerBuilder =>
-    {
-        producerBuilder.SetKeySerializer(ReusingInt64Serializer.Instance);
-        producerBuilder.SetValueSerializer(ReusingProtobufSerializer<SubmitOrderRequest>.Instance);
-    }
-);
+        BootstrapServers = builder.Configuration.GetConnectionString("kafka"),
+        LingerMs = 0,
+        Acks = Acks.All,
+        EnableIdempotence = true,
+        MessageTimeoutMs = 10_000, // then the client is told that the outcome is unknown
+        CompressionType = CompressionType.Lz4,
+        QueueBufferingMaxMessages = 1_000_000 // far more than PendingAcks admits, so it never fills up
+    }.ApplyKafkaSecurity(builder.Configuration),
+    sp.GetRequiredService<ILogger<KafkaOrderProducer>>(),
+    KafkaTracing.IsEnabled(builder.Configuration)));
 
-// An order is a few dozen bytes; the 4 MB gRPC default only helps an attacker.
-builder.Services.AddGrpc(options => options.MaxReceiveMessageSize = 4 * 1024);
+// Room for a batch of several hundred orders; the 4 MB gRPC default only helps an attacker.
+builder.Services.AddGrpc(options => options.MaxReceiveMessageSize = 32 * 1024);
 
 builder.Services.AddSingleton(_ => EngineOptions.FromConfiguration(builder.Configuration) with
 {

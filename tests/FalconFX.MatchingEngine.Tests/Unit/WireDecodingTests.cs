@@ -159,6 +159,23 @@ public class WireDecodingTests
     }
 
     [Fact]
+    public void EncodedOrder_ShouldBeIdenticalToTheOfficialBytes()
+    {
+        var random = new Random(8);
+        for (var i = 0; i < 20_000; i++)
+        {
+            var expected = RandomOrder(random);
+            var bytes = expected.ToByteArray();
+            var symbol = System.Text.Encoding.UTF8.GetBytes(expected.Symbol);
+            var buffer = new byte[OrderMessage.MaxEncodedSize(symbol.Length)];
+
+            var length = OrderMessage.Encode(expected, (long)expected.CorrelationId, symbol, buffer);
+
+            Assert.True(buffer.AsSpan(0, length).SequenceEqual(bytes), expected.ToString());
+        }
+    }
+
+    [Fact]
     public void LargestTrade_ShouldFitIntoTheAnnouncedSize()
     {
         var symbol = new byte[64];

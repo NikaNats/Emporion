@@ -1,15 +1,13 @@
-using Confluent.Kafka;
 using FalconFX.MatchingEngine.Models;
 using FalconFX.MatchingEngine.Services;
 using FalconFX.Protos;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
-using NSubstitute;
 using static FalconFX.MatchingEngine.Tests.EngineTestHelpers;
 
 namespace FalconFX.MatchingEngine.Tests.Services;
 
-public class KafkaOrderLogTests
+public sealed class KafkaOrderLogTests : IDisposable
 {
     private sealed class Receiver : IOrderAckReceiver
     {
@@ -21,61 +19,79 @@ public class KafkaOrderLogTests
         }
     }
 
-    private readonly IProducer<long, SubmitOrderRequest> _producer =
-        Substitute.For<IProducer<long, SubmitOrderRequest>>();
+    private sealed class FakeOrderProducer : IOrderProducer
+    {
+        public OrderFailedHandler? Failed { get; set; }
+        public int Batches { get; private set; }
 
+        /// <summary>Orders that reached the broker.</summary>
+        public List<(long OrderId, long CorrelationId)> Sent { get; } = [];
+
+        public IOrderBatch CreateBatch()
+        {
+            Batches++;
+            return new Batch(this);
+        }
+
+        private sealed class Batch(FakeOrderProducer producer) : IOrderBatch
+        {
+            private readonly List<(long, long)> _held = [];
+
+            public void Add(SubmitOrderRequest order, long correlationId) => _held.Add((order.Id, correlationId));
+
+            public void Flush()
+            {
+                producer.Sent.AddRange(_held);
+                _held.Clear();
+            }
+        }
+    }
+
+    private readonly EngineWorker _engine = CreateEngine(new FakeTradeProducer());
+    private readonly FakeOrderProducer _producer = new();
     private readonly Receiver _receiver = new();
+    private readonly KafkaOrderLog _log;
+
+    public KafkaOrderLogTests()
+        => _log = new KafkaOrderLog(_engine, _producer, NullLogger<KafkaOrderLog>.Instance);
+
+    public void Dispose()
+    {
+        _log.Dispose();
+        _engine.Dispose();
+    }
 
     private static SubmitOrderRequest Order(long id) => new()
     {
         Id = id, Side = 1, Price = 100, Quantity = 1, Symbol = "EURUSD"
     };
 
-    private void OnProduce(Action<ulong, Action<DeliveryReport<long, SubmitOrderRequest>>> action)
-        => _producer.When(p => p.Produce(Arg.Any<TopicPartition>(), Arg.Any<Message<long, SubmitOrderRequest>>(),
-                Arg.Any<Action<DeliveryReport<long, SubmitOrderRequest>>>()))
-            .Do(call => action(call.Arg<Message<long, SubmitOrderRequest>>().Value.CorrelationId,
-                call.Arg<Action<DeliveryReport<long, SubmitOrderRequest>>>()));
-
-    private static DeliveryReport<long, SubmitOrderRequest> Failure(ulong correlationId, PersistenceStatus status)
-        => new()
-        {
-            TopicPartitionOffsetError = new TopicPartitionOffsetError("orders", 0, 0, new Error(ErrorCode.Local_MsgTimedOut)),
-            Status = status,
-            Message = new Message<long, SubmitOrderRequest>
-            {
-                Value = new SubmitOrderRequest { CorrelationId = correlationId }
-            }
-        };
-
     [Fact]
     public async Task Order_ShouldBeAcknowledgedOnceAndOnlyAfterTheEngineReadIt()
     {
-        using var engine = CreateEngine(new FakeTradeProducer());
-        using var log = new KafkaOrderLog(engine, _producer, NullLogger<KafkaOrderLog>.Instance);
-        var correlationId = 0L;
-        OnProduce((id, _) => correlationId = (long)id);
-
-        await log.AppendAsync(Order(5), _receiver, CancellationToken.None);
+        using var writer = _log.CreateWriter(_receiver);
+        await writer.AppendAsync(Order(5), CancellationToken.None);
+        writer.Flush();
         _receiver.Acks.Should().BeEmpty();
 
+        var correlationId = _producer.Sent.Should().ContainSingle().Which.CorrelationId;
         var ack = new OrderAck(5, true, 0, "ok");
-        log.Route(correlationId, in ack);
-        log.Route(correlationId, in ack); // the same order replayed
+        _log.Route(correlationId, in ack);
+        _log.Route(correlationId, in ack); // the same order replayed
 
         _receiver.Acks.Should().ContainSingle().Which.OrderId.Should().Be(5);
     }
 
     [Theory]
-    [InlineData(PersistenceStatus.NotPersisted, OrderAck.OrderLogUnavailable)]
-    [InlineData(PersistenceStatus.PossiblyPersisted, OrderAck.OutcomeUnknown)]
-    public async Task FailedDelivery_ShouldSayWhetherTheOrderMayStillExecute(PersistenceStatus status, int reason)
+    [InlineData(false, OrderAck.OrderLogUnavailable)]
+    [InlineData(true, OrderAck.OutcomeUnknown)]
+    public async Task FailedDelivery_ShouldSayWhetherTheOrderMayStillExecute(bool mayExecute, int reason)
     {
-        using var engine = CreateEngine(new FakeTradeProducer());
-        using var log = new KafkaOrderLog(engine, _producer, NullLogger<KafkaOrderLog>.Instance);
-        OnProduce((id, onDelivery) => onDelivery(Failure(id, status)));
+        using var writer = _log.CreateWriter(_receiver);
+        await writer.AppendAsync(Order(5), CancellationToken.None);
+        writer.Flush();
 
-        await log.AppendAsync(Order(5), _receiver, CancellationToken.None);
+        _producer.Failed!(_producer.Sent[0].CorrelationId, mayExecute, "timed out");
 
         _receiver.Acks.Should().ContainSingle().Which.Should()
             .Match<OrderAck>(a => !a.Accepted && a.RejectReason == reason && a.OrderId == 5);
@@ -84,68 +100,60 @@ public class KafkaOrderLogTests
     [Fact]
     public async Task StoppedEngine_ShouldAnswerWaitingAndLaterOrders()
     {
-        using var engine = CreateEngine(new FakeTradeProducer());
-        using var log = new KafkaOrderLog(engine, _producer, NullLogger<KafkaOrderLog>.Instance);
-        await engine.StartAsync(CancellationToken.None);
-        await log.AppendAsync(Order(1), _receiver, CancellationToken.None);
+        using var writer = _log.CreateWriter(_receiver);
+        await _engine.StartAsync(CancellationToken.None);
+        await writer.AppendAsync(Order(1), CancellationToken.None);
 
-        await engine.StopAsync(CancellationToken.None);
+        await _engine.StopAsync(CancellationToken.None);
         await WaitUntilAsync(() => _receiver.Acks.Count == 1, "answer for the waiting order");
-        await log.AppendAsync(Order(2), _receiver, CancellationToken.None);
+        await writer.AppendAsync(Order(2), CancellationToken.None);
 
         _receiver.Acks.Select(a => a.OrderId).Should().Equal(1, 2);
         _receiver.Acks.Should().OnlyContain(a => a.RejectReason == OrderAck.OutcomeUnknown);
     }
 
     [Fact]
-    public async Task FullSendQueue_ShouldWaitAndTryAgain()
+    public async Task DisposedWriter_ShouldSendItsOrdersAndPassItsBatchOn()
     {
-        using var engine = CreateEngine(new FakeTradeProducer());
-        using var log = new KafkaOrderLog(engine, _producer, NullLogger<KafkaOrderLog>.Instance);
-        var attempts = 0;
-        OnProduce((_, _) =>
-        {
-            if (++attempts < 3)
-                throw new ProduceException<long, SubmitOrderRequest>(new Error(ErrorCode.Local_QueueFull), null!);
-        });
+        for (var id = 1; id <= 3; id++)
+            using (var writer = _log.CreateWriter(_receiver))
+                await writer.AppendAsync(Order(id), CancellationToken.None);
 
-        await log.AppendAsync(Order(1), _receiver, CancellationToken.None);
-
-        attempts.Should().Be(3);
-        _receiver.Acks.Should().BeEmpty();
+        _producer.Sent.Select(o => o.OrderId).Should().Equal(1, 2, 3);
+        _producer.Batches.Should().Be(1);
     }
 
     [Fact]
-    public async Task TraceHeaders_ShouldNotAccumulateInTheReusedMessage()
+    public async Task TooManyWaitingOrders_ShouldBeSentAndHoldBackTheNextOne()
     {
-        using var engine = CreateEngine(new FakeTradeProducer());
-        using var log = new KafkaOrderLog(engine, _producer, NullLogger<KafkaOrderLog>.Instance);
-        List<int> headersPerOrder = [];
+        using var writer = _log.CreateWriter(_receiver);
+        for (var id = 1; id <= PendingAcks.Capacity; id++)
+        {
+            var append = writer.AppendAsync(Order(id), CancellationToken.None);
+            Assert.True(append.IsCompletedSuccessfully);
+        }
 
-        // The tracing producer of Aspire writes to the message it is given.
-        _producer.When(p => p.Produce(Arg.Any<TopicPartition>(), Arg.Any<Message<long, SubmitOrderRequest>>(),
-                Arg.Any<Action<DeliveryReport<long, SubmitOrderRequest>>>()))
-            .Do(call =>
-            {
-                var headers = call.Arg<Message<long, SubmitOrderRequest>>().Headers;
-                headers.Add("traceparent", [1]);
-                headersPerOrder.Add(headers.Count);
-            });
+        var next = writer.AppendAsync(Order(-1), CancellationToken.None).AsTask();
+        _producer.Sent.Should().HaveCount(PendingAcks.Capacity, "their outcome makes room for the next order");
+        next.IsCompleted.Should().BeFalse();
 
-        for (var id = 1; id <= 3; id++) await log.AppendAsync(Order(id), _receiver, CancellationToken.None);
+        var ack = new OrderAck(1, true, 0, "ok");
+        _log.Route(_producer.Sent[0].CorrelationId, in ack);
+        await next.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
+        writer.Flush();
 
-        headersPerOrder.Should().Equal(1, 1, 1);
+        _producer.Sent[^1].OrderId.Should().Be(-1);
     }
 
     [Fact]
     public void PendingAcks_ShouldNotConfuseReusedSlots()
     {
         var pending = new PendingAcks();
-        var first = pending.Add(1, _receiver);
+        pending.TryAdd(1, _receiver, 3, out var first).Should().BeTrue();
         pending.TryTake(first, out var orderId, out _).Should().BeTrue();
         orderId.Should().Be(1);
 
-        var second = pending.Add(2, _receiver);
+        pending.TryAdd(2, _receiver, 3, out var second).Should().BeTrue();
 
         second.Should().NotBe(first);
         pending.TryTake(first, out _, out _).Should().BeFalse();

@@ -84,14 +84,32 @@ internal sealed class FakeTradeProducer : IProducer<long, TradeExecuted>
     public void Dispose() { }
 }
 
-/// <summary>Order log without a broker: orders go straight to the engine.</summary>
+/// <summary>Order log without a broker: flushed orders go straight to the engine.</summary>
 internal sealed class InProcessOrderLog(EngineWorker engine) : IOrderLog
 {
-    public ValueTask AppendAsync(SubmitOrderRequest order, IOrderAckReceiver receiver, CancellationToken token)
-        => engine.EnqueueOrderAsync(new OrderEnvelope(
-            new Order(order.Id, (OrderSide)order.Side, order.Price, order.Quantity, order.AccountId, order.Symbol,
-                (OrderExecutionType)order.OrderType),
-            OnProcessed: ack => receiver.OnAck(in ack)), token);
+    public IOrderWriter CreateWriter(IOrderAckReceiver receiver) => new Writer(engine, receiver);
+
+    private sealed class Writer(EngineWorker engine, IOrderAckReceiver receiver) : IOrderWriter
+    {
+        private readonly List<OrderEnvelope> _held = [];
+
+        public ValueTask AppendAsync(SubmitOrderRequest order, CancellationToken token)
+        {
+            _held.Add(new OrderEnvelope(
+                new Order(order.Id, (OrderSide)order.Side, order.Price, order.Quantity, order.AccountId, order.Symbol,
+                    (OrderExecutionType)order.OrderType),
+                OnProcessed: ack => receiver.OnAck(in ack)));
+            return ValueTask.CompletedTask;
+        }
+
+        public void Flush()
+        {
+            foreach (var order in _held) engine.EnqueueOrderAsync(order).AsTask().GetAwaiter().GetResult();
+            _held.Clear();
+        }
+
+        public void Dispose() => Flush();
+    }
 }
 
 internal sealed class TempDirectory : IDisposable
