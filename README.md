@@ -153,11 +153,11 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 
 - **Read-Ahead**: Consumers buffer up to 128 MB and 500,000 messages. With librdkafka's defaults, fetching pauses for a second at 100,000 messages, which capped the engine at about 167,000 orders per second.
 - **Batch Processing**: TradeProcessor stores up to 10,000 trades per batch and up to four full batches at once. Under light load there is only one batch at a time, and a trade never waits for a batch to fill. Kafka offsets and tickers are released in the order the trades were read, whichever batch finishes first.
-- **PostgreSQL Binary COPY**: Batches are copied straight into the `Trades` table, without EF Core or a staging table. Each batch is encoded into one reused buffer and sent as a whole. After a crash a batch can hold trades that are already stored: the unique index then rejects it as a whole, and it is stored again through a staging table that skips the repeats.
+- **PostgreSQL Binary COPY**: Batches are copied straight into the `Trades` table, without EF Core or a staging table. Each batch is encoded into one reused buffer and sent as a whole. After a crash a batch can hold trades that are already stored: the unique index then rejects it as a whole, and it is stored again through a staging table that skips the repeats. The unique index on (`LogId`, `TradeId`) is also the primary key, so there is no index on `Id`. At startup the service sends a few batches into temporary tables, so that the first trades find open connections and compiled code.
 - **Kafka Optimization**:
   - LZ4 compression for network efficiency.
   - Trades are produced with `Acks.All` and idempotence; the synthetic MarketMaker feed uses leader acknowledgment.
-  - Configurable linger times for batching.
+  - A trade waits at most 1 ms for others before it is sent. Under load batches fill up sooner.
 - **Commit-Then-Publish**: Redis ticker updates are awaited and published only after the PostgreSQL transaction commits, so clients never see phantom ticks.
 - **Deterministic Partitioning**: Orders and trades are keyed by a deterministic FNV-1a symbol hash, preserving strict per-symbol FIFO across a six-partition topic.
 - **.NET 11 and C# 15**: All projects are compiled with runtime-async, where the runtime suspends async methods itself instead of using compiler-generated state machines. Collection expression arguments (`[with(...)]`) set comparers and capacities.
@@ -196,7 +196,7 @@ Distributed tracing and metrics via OpenTelemetry:
 
 ## 🏆 Performance Metrics
 
-Medians of repeated runs, with the range in brackets. Measured 2026-12-24 on .NET 11.0.1 (Linux) in a cloud container with 4 vCPUs of an Intel Xeon at 2.10 GHz. Kafka and PostgreSQL run in the same container.
+Medians of repeated runs, with the range in brackets. Measured 2026-12-24 and 2026-12-25 on .NET 11.0.1 (Linux) in a cloud container with 4 vCPUs of an Intel Xeon at 2.10 GHz. Kafka and PostgreSQL run in the same container.
 
 | Metric | Value | Notes |
 |--------|-------|-------|
@@ -204,10 +204,11 @@ Medians of repeated runs, with the range in brackets. Measured 2026-12-24 on .NE
 | **gRPC, batches of 100** (`StreamOrderBatches`) | ~770,000 orders/sec (745,000–841,000) | 4,000,000 orders over 4 streams, each written to Kafka, executed and acknowledged; TLS, client on the same machine |
 | **gRPC, one order per message** (`StreamOrders`) | ~125,000 orders/sec (112,000–135,000) | The same with 1,000,000 orders |
 | **gRPC Round Trip (p50/p95/p99)** | 1.46 / 2.64 / 4.48 ms | At 10,000 orders/sec, until the acknowledgement; 0.74 / 0.93 / 1.11 ms with a single order in flight |
-| **Kafka to PostgreSQL** | ~315,000 trades/sec (294,000–322,000) | 2,000,000 trades stored by TradeProcessor; this limits the whole system under sustained load |
-| **System E2E Throughput (L3)** | ~71,000 orders/sec (53,200–75,500) | 50,000-order burst through Kafka and PostgreSQL |
-| **E2E Elapsed Time / Order** | ~14 μs | Inverse throughput, **not** per-order latency |
-| **Trade → DB Latency (p50/p95/p99)** | 134 / 164 / 168 ms | Under the burst, so mostly queueing; excludes the commit |
+| **Kafka to PostgreSQL** | ~399,000 trades/sec (377,000–412,000) | 2,000,000 trades stored by TradeProcessor; this limits the whole system under sustained load |
+| **System E2E Throughput (L3)** | ~101,000 orders/sec (91,100–109,900) | 50,000-order burst through Kafka and PostgreSQL; completion is now checked every 20 ms instead of 200 ms |
+| **E2E Elapsed Time / Order** | ~10 μs | Inverse throughput, **not** per-order latency |
+| **Trade → DB Latency (p50/p95/p99)** | 2.1 / 3.5 / 5.2 ms | At 1,000 orders/sec, from the match to the row in PostgreSQL; excludes the commit |
+| **Trade → DB Latency under the burst** | 104 / 121 / 133 ms | Mostly queueing, right after the services started |
 | **Order Book (L1)** | ~35 ns/order, 0 B | BenchmarkDotNet, 1,000 mixed-price orders |
 | **Tick-to-Trade (L0)** | ~3.5 M orders/sec, p50 252 ns | Risk check + match in a book of 1,000,000 orders; percentiles of 1,000-order batch averages |
 | **Matching Engine Thread** | ~1.7–1.8 M orders/sec, 0 B | Fed from memory; excludes Kafka and protobuf |
@@ -240,16 +241,29 @@ A stream with one order per message is limited by HTTP/2, TLS and gRPC, which ha
 
 ### Kafka to PostgreSQL, before and after
 
-2,000,000 trades stored by the TradeProcessor service, five runs per version, alternating. **Before** is commit `e05146b`:
+2,000,000 trades stored by the TradeProcessor service, five runs per version, alternating. **Before** is commit `1aa7afb`:
 
 | | Before | After |
 |---|---:|---:|
-| Trades per second | 181,200 (174,300–187,000) | 315,100 (294,200–322,400) |
-| CPU time of the service | 11.0 s | 5.9 s |
+| Trades per second | 336,800 (325,200–350,200) | 398,700 (376,900–412,100) |
+| Database log written | 867 MB | 725 MB |
 
-About a quarter of the gain comes from the service itself. The rest needs the PostgreSQL memory settings that AppHost now sets (`shared_buffers=512MB`, `wal_buffers=64MB`, `max_wal_size=4GB`). **A server of your own needs the same settings**; with PostgreSQL's defaults the rate is about 215,000. Commits are as durable as before.
+The gain comes from one index less: the unique index on (`LogId`, `TradeId`) is now the primary key, and the one on `Id`, which no query used, is gone. The round before, raw binary COPY and the PostgreSQL memory settings that AppHost sets (`shared_buffers=512MB`, `wal_buffers=64MB`, `max_wal_size=4GB`) had raised the rate from 181,200 to 315,100. **A server of your own needs the same settings.** Commits are as durable as before.
 
-The 50,000-order burst holds only three batches of trades. Its median improved from 64,000 to 71,000 orders per second, but the ranges overlap.
+### From the match to PostgreSQL, before and after
+
+Time between a match and the moment its row is written, same commits, five runs per version, alternating:
+
+| | Before | After |
+|---|---:|---:|
+| 1,000 orders/s, p50 | 4.9 ms (4.5–6.7) | 2.1 ms (2.0–2.1) |
+| 1,000 orders/s, p99 | 9.0 ms (8.4–23.2) | 5.2 ms (4.1–5.9) |
+| About 10,000 orders/s, p50 | 3.9 ms (3.8–4.1) | 2.0 ms (1.9–2.0) |
+| First 50,000-order burst after a start, p95 | 97 ms (83–104) | 66 ms (59–78) |
+
+Trades now wait at most 1 ms for others before they are sent to Kafka, instead of 5 ms, and the TradeProcessor warms up its database path at startup. The engine's maximum rate did not change.
+
+Throughput of the whole-system burst did not change measurably: 98,200 orders/s before and 101,400 after, with overlapping ranges. The table above used to say 71,000 because the benchmark checked for completion only every 200 ms.
 
 ## 📦 Project Structure
 
@@ -442,7 +456,7 @@ Rules the design depends on:
 - A gRPC acknowledgement with reason 200 means the order was not accepted by the log. With 201 the outcome is unknown and the order may still execute: resend it **with the same order ID**.
 - gRPC orders and cancels need a symbol.
 
-**Upgrading from an earlier version:** stop every old TradeProcessor and engine first. The new TradeProcessor adds three columns, gives `InsertedAt` a default and replaces the unique index on `TradeId` with one on (`LogId`, `TradeId`). It also makes connections take row IDs in blocks, so `Trades.Id` has gaps and only identifies a row; use `Timestamp` for the order of trades. Old snapshots are still read. Do not use `Replay` across the upgrade: older trades are stored with `LogId` 0 and would be inserted again.
+**Upgrading from an earlier version:** stop every old TradeProcessor and engine first. The new TradeProcessor adds three columns, gives `InsertedAt` a default and replaces the unique index on `TradeId` with one on (`LogId`, `TradeId`). It also makes connections take row IDs in blocks, so `Trades.Id` has gaps; use `Timestamp` for the order of trades. The primary key moves from `Id` to (`LogId`, `TradeId`) without rewriting the table, unless a foreign key or a view depends on the old one. Searching by `Id` alone then reads the whole table; if you need that, add an index on it. Old snapshots are still read. Do not use `Replay` across the upgrade: older trades are stored with `LogId` 0 and would be inserted again.
 
 ### Engine Settings
 

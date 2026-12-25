@@ -134,7 +134,7 @@ public static class SystemE2EBenchmark
 
         while (currentCount < initialCount + expectedTrades)
         {
-            await Task.Delay(200).ConfigureAwait(false);
+            await Task.Delay(20).ConfigureAwait(false);
             currentCount = await GetTradeCountAsync(postgresConnString).ConfigureAwait(false);
 
             if (sw.Elapsed - lastReport > TimeSpan.FromSeconds(2))

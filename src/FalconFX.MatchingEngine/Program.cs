@@ -39,7 +39,7 @@ builder.Services.AddSingleton(sp => new KafkaTradePublisher(
     new ProducerConfig
     {
         BootstrapServers = builder.Configuration.GetConnectionString("kafka"),
-        LingerMs = 5,
+        LingerMs = 1, // a lone trade waits this long; under load batches fill up sooner anyway
         BatchSize = 512 * 1024, // 512KB
         MessageMaxBytes = 5_242_880, // 5MB limit
         BatchNumMessages = 10_000,

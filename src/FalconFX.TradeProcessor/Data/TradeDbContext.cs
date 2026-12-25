@@ -10,8 +10,11 @@ public class TradeDbContext(DbContextOptions<TradeDbContext> options) : DbContex
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<TradeRecord>()
-            .HasIndex(t => new { t.LogId, t.TradeId })
-            .IsUnique();
+            .HasKey(t => new { t.LogId, t.TradeId });
+
+        modelBuilder.Entity<TradeRecord>()
+            .Property(t => t.Id)
+            .ValueGeneratedOnAdd();
 
         modelBuilder.Entity<TradeRecord>()
             .HasIndex(t => new { t.Symbol, t.Timestamp });
