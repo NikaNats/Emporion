@@ -201,7 +201,8 @@ Medians of repeated runs, with the range in brackets. Measured 2026-12-24 and 20
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| **Whole system, sustained** | ~724,000 orders/sec (680,000–777,000) | 4,000,000 waiting orders through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, 1,779,066 trades stored |
+| **Whole system, sustained** | ~905,000 orders/sec (840,000–906,000) | 16,000,000 waiting orders through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, 7,112,632 trades stored |
+| **Whole system, short run** | ~724,000 orders/sec (680,000–777,000) | The same with 4,000,000 orders, right after the start; earlier versions of this table showed this value as sustained |
 | **Kafka to Kafka** | ~1,337,000 orders/sec (1,276,000–1,459,000) | The engine alone with the same orders, snapshots on |
 | **Order generator** (MarketMaker) | ~1,831,000 orders/sec (1,794,000–1,887,000) | Without its throttle, acknowledged by Kafka |
 | **Order → DB Latency at ten times the load (p50/p99/p99.9)** | 6.8 / 10.7 / 37 ms | At 100,000 orders/sec with 500,000 resting orders. p99.9 varied between 13 and 134 ms with the disk |
@@ -251,7 +252,23 @@ The engine used to stop while it copied the whole book for a snapshot, longer wi
 
 **p99.9 did not improve measurably.** It depends on the disk: when the system writes its collected data out, PostgreSQL waits for its log, sometimes for 100 ms. In four minutes at the same load both versions kept a constant memory size. Every service starts in under 2 seconds. Rounds before this one are in [BENCHMARKS.md](BENCHMARKS.md).
 
-**What would bring the next step** is hardware, not code: with PostgreSQL's log on a separate, very fast device p99.9 was 13 ms (12–32, three runs, log in memory as an experiment).
+**What would bring the next step** is hardware, not code: with PostgreSQL's log on a separate, very fast device p99.9 was 13 ms (12–32, three runs, log in memory as an experiment). On a single disk, two settings of the server help, see below.
+
+### Fewer rare delays on a Linux server
+
+About 80% of the data that Linux collects before writing it out are PostgreSQL's growing files. By default this happens all at once, about every 30 seconds, and PostgreSQL's log has to wait. Writing early and steadily avoids most of it. Order → database at 100,000 orders/s, eight runs each, `min_wal_size` set in both:
+
+| | Default | `vm.dirty_background_bytes` = 16 MB |
+|---|---:|---:|
+| p99 | 12.5 ms (10.6–21.7) | 10.7 ms (8.7–17.5) |
+| p99.9 | 63 ms (44–162) | 35 ms (13–52) |
+| Slowest order | 91 ms (59–200) | 49 ms (17–89) |
+
+```bash
+sudo sysctl -w vm.dirty_background_bytes=16777216   # the PostgreSQL host; add it to /etc/sysctl.d to keep it
+```
+
+Also start PostgreSQL with `min_wal_size=4GB`, so that it reuses log files instead of creating new ones under load. This keeps 4 GB of disk space occupied. Without it the first setting showed no clear gain (75 and 55 ms with widely overlapping ranges, five runs each). AppHost sets neither: the first applies to the whole machine, the second is too large for a development computer.
 
 ### gRPC orders, before and after
 

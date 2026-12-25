@@ -48,6 +48,18 @@ What made the difference:
 
 **What limits p99.9 is the disk.** Every 15 to 30 seconds PostgreSQL waited up to 140 ms for its log to reach the disk, mostly while the operating system wrote 150 to 250 MB of collected data. The same disk needed at most 18 ms without load. Letting Kafka (`log.flush.interval.ms`) or PostgreSQL (`backend_flush_after`) write out earlier did not help in one run each. With the log in memory, an experiment that would lose data in a power failure, p99.9 was 12.9 ms (12.1–31.9, three runs) and the whole system reached 724,000 orders/s (713,000–779,000), no clear gain. A separate fast disk for PostgreSQL's log is therefore the next step for rare delays, and more CPU cores for the throughput.
 
+**Follow-up: what else was tried** on this version, without changing the code:
+
+| Attempt | Result |
+| :--- | :--- |
+| Longer test, 16,000,000 orders, room for 2,500,000 resting ones | The whole system sustains **904,821** orders/s (840,204–906,428, five runs). The usual 4,000,000 orders take about five seconds, and much of that is start-up |
+| `vm.dirty_background_bytes` = 16 MB, with `min_wal_size` = 4 GB in both | p99.9 at 100,000 orders/s 63 → **35 ms** (44–162 and 13–52, eight runs each). See the README |
+| The same without `min_wal_size` | 75 → 55 ms (43–183 and 27–199, five runs each), not clear |
+| No profile-guided optimization (`TieredPGO`) | About 5% faster in the short test (802,000 against 763,000 orders/s, five runs), 892,000 instead of 905,000 orders/s in the long one (five runs). Left on |
+| Index pages filled to 100% instead of 90% | 737,000 against 763,000 orders/s in the short test (five runs), no gain |
+
+Measured by control group, PostgreSQL's files made up about 80% of the data waiting to be written, Kafka's about 20%.
+
 **A full book.** MarketMaker never cancels, so its orders at the outer prices pile up. After about 45 s at 100,000 orders/s, or, by calculation, 7 minutes at the default load, the book holds its maximum of 500,000 orders, and about 12% of the orders are rejected from then on. The system keeps running, but this is a property of the generator to keep in mind.
 
 ### The round before: a smaller index on the time
