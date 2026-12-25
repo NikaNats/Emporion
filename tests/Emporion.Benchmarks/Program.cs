@@ -29,6 +29,18 @@ public static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0] == "--flow")
+        {
+            await FlowBenchmark.RunAsync().ConfigureAwait(false);
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "--system")
+        {
+            await SystemBenchmark.RunAsync(args[1..]).ConfigureAwait(false);
+            return;
+        }
+
         if (args.Length > 0 && args[0] == "--real")
         {
             await RealPipelineBenchmark.RunAsync().ConfigureAwait(false);

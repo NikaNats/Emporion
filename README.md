@@ -21,7 +21,7 @@ Reading orders, matching them and writing the trades to Kafka allocates about 0.
 
 ## 🎯 Overview
 
-Emporion simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the engine reads orders from Kafka, matches them and writes the trades back at **~1.0 million orders per second**; the order book takes **~35 ns per order** in a mixed-price BenchmarkDotNet run; gRPC clients that send orders in batches get **~770,000 orders per second** executed and acknowledged; TradeProcessor stores **~315,000 trades per second** in PostgreSQL; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~0.70 s (~71,000 orders per second)**. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
+Emporion simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database, with the orders and cancels of the simulated market participants: the whole system, from Kafka to rows in PostgreSQL, handles **~850,000 messages per second**; the engine alone reads, matches and writes trades back to Kafka at **~2.0 million messages per second**; a limit order takes **~100 ns** in the order book (median); and a trade is in PostgreSQL **~4.5 ms** after its order was created (median, at 11,300 messages per second). gRPC clients that send orders in batches get **~770,000 orders per second** executed and acknowledged (measured earlier with random orders). See [Performance Metrics](#-performance-metrics) for ranges and [BENCHMARKS.md](BENCHMARKS.md) for methods.
 
 The system employs zero-allocation matching algorithms, lock-free data structures, and event-driven architecture to maintain performance, durability, and observability.
 
@@ -145,8 +145,8 @@ The core matching engine minimizes GC pressure through targeted memory managemen
 - **Lock-Free Delivery Tracking**: Confirmations are counted with atomic operations in recycled blocks, so the matching thread and the Kafka threads do not wait for each other.
 - **Batched Trade Publishing**: `KafkaTradePublisher` encodes trades into reused memory and hands them to librdkafka up to 256 at a time. It sends what it has as soon as no order is waiting, so batching adds no delay.
 - **Allocation-Free Reading**: `KafkaLogReader` takes messages in batches from the Kafka client's own native consumer and decodes protobuf in place, for orders in the engine and for trades in TradeProcessor. If a future client version changes those internals, it logs a warning and uses the public API, which is correct but allocates; a test fails first.
-- **Duplicate Protection**: Order IDs are unique per account. The last 32,768 to 65,536 finished orders per instrument are remembered, so a resent order is rejected instead of trading twice.
-- **PrimitiveOrderMap**: Open-addressed `(order ID, account ID) → int` map with backward-shift deletion: tight probe chains and no tombstones.
+- **Duplicate Protection**: Order IDs are unique per account. The last 32,768 to 65,536 finished orders per instrument are remembered, so a resent order is rejected instead of trading twice. One byte per remembered order is enough to rule out nearly every new one.
+- **PrimitiveOrderMap**: Open-addressed `(order ID, account ID) → int` map with backward-shift deletion. It starts small, so that a normal book stays in the CPU's cache, and doubles a few entries at a time, so growing never causes a pause. All sizes are allocated up front.
 
 ```csharp
 // Example: Zero-allocation order processing
@@ -206,62 +206,78 @@ Distributed tracing and metrics via OpenTelemetry:
 
 ## 🏆 Performance Metrics
 
-Medians of repeated runs, with the range in brackets. Measured 2026-12-24 and 2026-12-25 on .NET 11.0.1 (Linux) in a cloud container with 4 vCPUs of an Intel Xeon at 2.10 GHz. Kafka and PostgreSQL run in the same container.
+Medians of repeated runs, with the range in brackets, on .NET 11.0.1 (Linux) in a cloud container with 4 vCPUs of an Intel Xeon at 2.10 GHz. Kafka and PostgreSQL run in the same container. A "message" is an order or a cancel.
+
+### With the simulated market participants
+
+Measured 2026-12-25 with what the current MarketMaker sends: market makers that keep replacing their quotes, and traders. Of 100 messages 32 are cancels, 36 limit orders, 25 market orders and 6 immediate-or-cancel orders, in three instruments. They cause 42 trades.
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| **Whole system, sustained** | ~905,000 orders/sec (840,000–906,000) | 16,000,000 waiting orders through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, 7,112,632 trades stored |
-| **Whole system, short run** | ~724,000 orders/sec (680,000–777,000) | The same with 4,000,000 orders, right after the start; earlier versions of this table showed this value as sustained |
-| **Kafka to Kafka** | ~1,337,000 orders/sec (1,276,000–1,459,000) | The engine alone with the same orders, snapshots on |
-| **Order generator** (MarketMaker) | ~1,831,000 orders/sec (1,794,000–1,887,000) | Without its throttle, acknowledged by Kafka. Measured with the former random generator; the simulated participants reach roughly two thirds of it |
-| **Order → DB Latency at ten times the load (p50/p99/p99.9)** | 6.8 / 10.7 / 37 ms | At 100,000 orders/sec with 500,000 resting orders. p99.9 varied between 13 and 134 ms with the disk |
-| **Order → DB Latency (p50/p99/p99.9)** | 4.8 / 6.6 / 11.4 ms | At 10,000 orders/sec, from creating the order to the trade's row in PostgreSQL; excludes the commit |
-| **gRPC, batches of 100** (`StreamOrderBatches`) | ~770,000 orders/sec (745,000–841,000) | 4,000,000 orders over 4 streams, each written to Kafka, executed and acknowledged; TLS, client on the same machine |
-| **gRPC, one order per message** (`StreamOrders`) | ~125,000 orders/sec (112,000–135,000) | The same with 1,000,000 orders |
-| **gRPC Round Trip (p50/p95/p99)** | 1.46 / 2.64 / 4.48 ms | At 10,000 orders/sec, until the acknowledgement; 0.74 / 0.93 / 1.11 ms with a single order in flight |
-| **Kafka to PostgreSQL** | ~460,000 trades/sec (396,000–472,000) | 2,000,000 trades stored by TradeProcessor |
-| **System E2E Throughput (L3)** | ~100,000 orders/sec (72,000–114,000) | 50,000-order burst right after a start, five runs |
-| **E2E Elapsed Time / Order** | ~10 μs | Inverse throughput, **not** per-order latency |
-| **Trade → DB Latency (p50/p95/p99)** | 2.1 / 3.5 / 5.2 ms | At 1,000 orders/sec, from the match to the row in PostgreSQL; excludes the commit |
-| **Trade → DB Latency under the burst** | 116 / 134 / 140 ms | Mostly queueing, right after the services started |
-| **Order Book (L1)** | ~35 ns/order, 0 B | BenchmarkDotNet, 1,000 mixed-price orders |
-| **Longest pause for a snapshot** | ~0.1 ms | Matching thread, 500,000 resting orders |
-| **Restart after `kill -9`** | ~3 s | At 100,000 orders/sec, until trades arrive without delay again; one run, no trade lost or stored twice |
-| **Tick-to-Trade (L0)** | ~3.5 M orders/sec, p50 252 ns | Risk check + match in a book of 1,000,000 orders; percentiles of 1,000-order batch averages |
-| **Matching Engine Thread** | ~1.7–1.8 M orders/sec, 0 B | Fed from memory; excludes Kafka and protobuf |
-| **Internal Pipeline (L2)** | ~784,000 orders/sec | Protobuf parsing + queue + engine thread; short run, includes JIT warm-up |
+| **Whole system, sustained** | ~847,000 messages/sec (825,000–851,000) | 16,000,000 waiting messages through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, three runs |
+| **Whole system, short run** | ~791,000 messages/sec (735,000–836,000) | The same with 4,000,000 messages, right after the start |
+| **Kafka to Kafka, sustained** | ~1,966,000 messages/sec (1,951,000–2,147,000) | The engine alone with 16,000,000 messages, snapshots on, three runs |
+| **Kafka to Kafka, short run** | ~1,551,000 messages/sec (1,230,000–1,926,000) | The same with 4,000,000 messages; much of it is start-up |
+| **Kafka to PostgreSQL** | ~441,000 trades/sec (375,000–458,000) | TradeProcessor alone |
+| **Order → DB latency (p50/p99/p99.9)** | 4.5 / 6.0 / 15 ms | At 11,300 messages/sec, from creating the order to the trade's row in PostgreSQL; excludes the commit |
+| **The same at ten times the load** | 5.5 / 23 / 67 ms | At 101,000 messages/sec, 44,000 trades/sec. p99 varied between 17 and 39 ms with the disk |
+| **Matching thread** | ~4.2 M messages/sec (3.3–4.6 M) | Risk check, matching and trade messages, fed from memory; without Kafka and protobuf |
+| **Order books alone** | ~10.9 M messages/sec (10.1–12.4 M) | About 92 ns per message |
+| **One limit order in the book (p50/p99/p99.9)** | 99 / 383 / 662 ns | Each timed on its own, includes about 20 ns for reading the clock |
+| **One cancel in the book (p50/p99/p99.9)** | 83 / 257 / 453 ns | |
+| **Allocated on the matching thread** | 1.0 byte/message | |
 
-Earlier versions of this table came from a laptop with an Intel Core i7-12700H, which is several times faster in the in-memory rows. Those figures are still in [BENCHMARKS.md](BENCHMARKS.md), next to the .NET 10 comparison and how to reproduce all of this. Do not compare numbers across the two machines.
-
-### Resources at the default load
-
-All four services for 15 seconds at 10,000 orders per second, about 4,500 trades per second, after a warm-up:
-
-| Service | CPU, % of one core | Memory | Allocated per second |
-|---|---:|---:|---:|
-| MatchingEngine | 9.4 | 152 MB | 36 KB |
-| TradeProcessor | 15.2 | 161 MB | 514 KB |
-| MarketMaker | 6.9 | 78 MB | 31 KB |
-| Gateway, no clients | 5.8 | 102 MB | 77 KB |
+`--flow` and `--system` measure all of this, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Latest round, before and after
 
-This round looked at what earlier ones had not: rare delays, start-up and long runs. Same machine, five runs per version (ten for the whole system), alternating. **Before** is commit `1d5e816`:
+**Before** is commit `8cf5d6d`. Same machine, alternating, five runs per version (three for the sustained rows, six for the short run; the sustained rows did not alternate):
 
 | | Before | After |
 |---|---:|---:|
-| Longest pause of the matching thread for a snapshot of 500,000 orders | 6 ms | 0.1 ms |
-| Order → database p99 at 100,000 orders/s | 16.2 ms (13.1–22.8) | 10.7 ms (9.0–13.6) |
-| Order → database, worst order of a typical second | 25 ms | 10 ms |
-| Order → database p99.9 | 29 ms (21–45) | 37 ms (13–134) |
-| Engine with snapshots on, orders per second | 1,085,000 (1,019,000–1,148,000) | 1,337,000 (1,276,000–1,459,000) |
-| Whole system without snapshots, orders per second | 737,000 (653,000–775,000) | 724,000 (680,000–777,000) |
+| Order books alone, messages per second | 7,495,000 (7,370,000–8,003,000) | 10,916,000 (10,107,000–12,389,000) |
+| Matching thread, messages per second | 2,513,000 (2,009,000–2,681,000) | 4,153,000 (3,315,000–4,614,000) |
+| One limit order in the book, p50 | 201 ns (196–226) | 99 ns (80–133) |
+| One cancel in the book, p50 | 149 ns (137–185) | 83 ns (68–105) |
+| Whole system, sustained, messages per second | 726,000 (681,000–763,000) | 847,000 (825,000–851,000) |
+| Whole system, short run, messages per second | 730,000 (724,000–755,000) | 791,000 (735,000–836,000) |
+| Engine, Kafka to Kafka, sustained, messages per second | 1,616,000 (1,584,000–1,683,000) | 1,966,000 (1,951,000–2,147,000) |
+| Engine memory at 101,000 messages/s | 211 MB (209–213) | 143 MB (139–144) |
+| Order → database p50 at 101,000 messages/s | 5.8 ms (5.4–6.0) | 5.5 ms (5.2–6.2) |
 
-The engine used to stop while it copied the whole book for a snapshot, longer with every resting order. Now it copies a few orders at a time between incoming ones. Snapshots are also written less often under heavy load, so a crash at the highest rates replays up to 1,000,000 orders instead of 100,000, which takes about a second.
+The matching thread spent most of its time waiting for memory. The table of order IDs was sized for a full book, so nearly every look-up missed the CPU's caches; now it starts small and grows a little with every new order. The engine also reads the clock only for orders that trade, and no longer writes to memory that other threads are reading.
 
-**p99.9 did not improve measurably.** It depends on the disk: when the system writes its collected data out, PostgreSQL waits for its log, sometimes for 100 ms. In four minutes at the same load both versions kept a constant memory size. Every service starts in under 2 seconds. Rounds before this one are in [BENCHMARKS.md](BENCHMARKS.md).
+**What did not change:** the latency up to the database, which is mostly Kafka and PostgreSQL. In the short run the engine alone scatters more than the versions differ (1,501,000 and 1,551,000), because compiling its code takes much of that time. In a book of 1,000,000 orders, twice the default limit of an instrument, the table has to be large and the new version gains nothing (`--hft`: 3.9 against 4.1 million orders per second).
 
-**What would bring the next step** is hardware, not code: with PostgreSQL's log on a separate, very fast device p99.9 was 13 ms (12–32, three runs, log in memory as an experiment). On a single disk, two settings of the server help, see below.
+A bug found on the way: with an interval of 1 ms, MarketMaker sent only 28% of its configured load, because the system's timer is coarser than that. It now keeps the rate.
+
+### Measured earlier, with random orders
+
+These rows are from 2026-12-24 and 2026-12-25, before the simulated participants, and were not measured again. Do not compare them with the ones above: random orders are never cancelled.
+
+| Metric | Value | Notes |
+|--------|-------|-------|
+| **gRPC, batches of 100** (`StreamOrderBatches`) | ~770,000 orders/sec (745,000–841,000) | 4,000,000 orders over 4 streams, each written to Kafka, executed and acknowledged; TLS, client on the same machine |
+| **gRPC, one order per message** (`StreamOrders`) | ~125,000 orders/sec (112,000–135,000) | The same with 1,000,000 orders |
+| **gRPC Round Trip (p50/p95/p99)** | 1.46 / 2.64 / 4.48 ms | At 10,000 orders/sec, until the acknowledgement; 0.74 / 0.93 / 1.11 ms with a single order in flight |
+| **System E2E Throughput (L3)** | ~100,000 orders/sec (72,000–114,000) | 50,000-order burst right after a start, five runs |
+| **Trade → DB Latency under the burst (p50/p95/p99)** | 116 / 134 / 140 ms | Mostly queueing, right after the services started |
+| **Longest pause for a snapshot** | ~0.1 ms | Matching thread, 500,000 resting orders |
+| **Restart after `kill -9`** | ~3 s | At 100,000 orders/sec, until trades arrive without delay again; one run, no trade lost or stored twice |
+
+The former sustained figure of 905,000 orders per second belongs to that workload as well. Rounds before this one, the .NET 10 comparison and results from a much faster laptop are in [BENCHMARKS.md](BENCHMARKS.md). Do not compare numbers across machines.
+
+### Resources under constant load
+
+Measured for 20 seconds after 15 seconds of warm-up, share of one CPU core and memory:
+
+| Service | 11,300 messages/s | 101,000 messages/s |
+|---|---:|---:|
+| MatchingEngine | 12.7%, 138 MB | 22.1%, 143 MB |
+| TradeProcessor | 29.6%, 155 MB | 39.3%, 148 MB |
+| MarketMaker | 13.7%, 183 MB | 24.1%, 215 MB |
+
+MarketMaker sends a batch every millisecond here instead of every 10 ms, its default.
 
 ### Fewer rare delays on a Linux server
 
@@ -369,7 +385,7 @@ Emporion/
 - Uses Snowflake IDs and symbol-based partition keys.
 - Encodes orders in place and sends them in batches, almost without allocating.
 - Publishes to the `orders` Kafka topic.
-- Load is set by `MarketMaker:BatchSize` (100) and `MarketMaker:BatchIntervalMs` (10; 0 removes the throttle), cancels included. `MarketMaker:Seed` makes the decisions repeatable, apart from when trades arrive.
+- Load is set by `MarketMaker:BatchSize` (100) and `MarketMaker:BatchIntervalMs` (10; 0 removes the throttle), cancels included. The load is kept even where the system's timer is coarser than the interval. `MarketMaker:Seed` makes the decisions repeatable, apart from when trades arrive.
 
 #### 2. **MatchingEngine** (Core Logic)
 - Consumes orders from Kafka (`orders`) and accepts bidirectional gRPC streams, order by order or in batches, with per-order acknowledgements (including O(1) cancels and Market/IOC execution types).
@@ -428,7 +444,7 @@ Lighthouse rates performance, accessibility, best practices and SEO with 100 eac
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/NikaNats/FalconFx.git Emporion
+   git clone https://github.com/NikaNats/Emporion.git
    cd Emporion
    ```
 
@@ -628,7 +644,7 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ gRPC acks including immediate client half-close, unknown/empty symbol rejection
 - ✅ Redis-after-commit, transient retry, per-symbol pooling/coalescing
 - ✅ Overlapping database batches: every trade stored once, offsets released in order, nothing lost when one batch fails
-- ✅ Primitive order map (collisions/backward-shift/churn), ring-buffer growth/wrap-around and FIFO advancement
+- ✅ Primitive order map (collisions/backward-shift/churn, growth against a dictionary), ring-buffer growth/wrap-around and FIFO advancement
 - ✅ gRPC abort with queued orders, late delivery callbacks, wrap-around ring growth with non-zero head, sharded-mode matching/drain cleanup
 - ✅ Identical trades after replay, missing-snapshot policy, acknowledged gRPC orders surviving the loss of engine state
 - ✅ Wire decoders against the official protobuf parser, lock-free queue with concurrent producers

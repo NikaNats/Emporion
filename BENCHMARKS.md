@@ -7,9 +7,104 @@ The [current results](#current-results-2026-12-25) come from a cloud container. 
 > **Environment:** cloud container, 4 vCPUs of an Intel Xeon at 2.10 GHz, 16 GB, Ubuntu 24.04 | .NET SDK 11.0.101, runtime 11.0.1  
 > **Shared by everything:** the broker, the database and the load generator run in the same container.  
 > One benchmark at a time, Release, medians with (min–max).  
-> The latest two rounds, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
+> The first three rounds below, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
 
-### Latest round: rare delays, start-up and long runs
+### Latest round: the matching thread, with the simulated participants
+
+**Before** is commit `8cf5d6d`. Alternating, six runs per version for the full load, five for everything else unless noted. Unlike in earlier rounds the tests are part of the repository: `--flow` and `--system`.
+
+**The workload is new.** Since MarketMaker simulates participants, the stream looks different: many cancels, small books, three instruments. A run replays a recording, so both versions get the same messages. In 2,000,000 messages there are 649,701 cancels (365,856 of orders still in the book), 721,851 limit, 503,798 market and 124,650 immediate-or-cancel orders, and 834,892 trades. **Do not compare these results with earlier rounds**, which used random orders without cancels.
+
+**In memory (`--flow`).** "Order books" is only the matching. "Matching thread" adds the queue, risk checks, delivery tickets and trade messages, with a publisher that throws them away.
+
+| | Before | After |
+| :--- | ---: | ---: |
+| Order books, messages / sec | 7,495,263 (7,370,226–8,003,387) | **10,916,214** (10,107,182–12,389,386) |
+| Matching thread, messages / sec | 2,512,861 (2,009,058–2,681,225) | **4,153,404** (3,314,518–4,614,172) |
+| Allocated / message | 1.0 B | 1.0 B |
+
+One message in the order book, each timed on its own. The clock itself takes about 20 ns, which is included:
+
+| | | Before | After |
+| :--- | :--- | ---: | ---: |
+| Limit | p50 | 201 ns (196–226) | **99 ns** (80–133) |
+| | p99 | 472 ns (461–532) | 383 ns (333–459) |
+| | p99.9 | 728 ns (684–927) | 662 ns (575–878) |
+| Cancel | p50 | 149 ns (137–185) | **83 ns** (68–105) |
+| | p99 | 467 ns (444–560) | 257 ns (235–285) |
+| | p99.9 | 683 ns (627–923) | 453 ns (433–556) |
+| Market | p50 | 225 ns (223–254) | **131 ns** (108–175) |
+| | p99 | 682 ns (658–896) | 670 ns (587–781) |
+| Immediate-or-cancel | p50 | 207 ns (203–232) | **106 ns** (86–143) |
+| | p99 | 691 ns (685–900) | 661 ns (579–790) |
+
+**Full load (`--system … load`).** The real services with snapshots on work off 4,000,000 waiting messages (1,659,601 trades), first one after the other and then together.
+
+| | Metric | Before | After |
+| :--- | :--- | ---: | ---: |
+| **Whole system** | Messages / sec | 730,222 (724,244–755,358) | **790,572** (735,307–836,014) |
+| Engine, Kafka to Kafka | Messages / sec | 1,500,954 (1,303,356–1,662,483) | 1,551,048 (1,230,235–1,926,474) |
+| | CPU time, startup included | 8.1 s (7.3–8.7) | 7.3 s (6.0–8.7) |
+| | Peak memory | 386 MB (383–391) | **318 MB** (312–339) |
+| TradeProcessor, Kafka to PostgreSQL (unchanged) | Trades / sec | 419,812 (404,612–442,757) | 441,149 (374,888–458,474) |
+
+The TradeProcessor did not change, so its two values show how much the machine alone varies: 5% between the medians. The engine's result in this short run is within that. The whole system was faster in every one of the six pairs, by 1 to 14%.
+
+**Long run, 16,000,000 messages** (6,640,044 trades). Three runs per version, first the new one and then the old one, not alternating:
+
+| | Metric | Before | After |
+| :--- | :--- | ---: | ---: |
+| **Whole system** | Messages / sec | 725,926 (680,543–762,707) | **846,789** (825,125–851,444) |
+| **Engine**, Kafka to Kafka | Messages / sec | 1,615,792 (1,584,204–1,683,172) | **1,965,850** (1,950,941–2,147,013) |
+| | CPU time, startup included | 24.7 s (24.4–25.9) | 20.8 s (18.7–21.6) |
+| | Peak memory | 397 MB (392–400) | 329 MB (320–339) |
+| TradeProcessor (unchanged) | Trades / sec | 391,332 (385,509–404,700) | 407,190 (386,476–425,254) |
+
+In the short run the engine is busy for less than three seconds, and much of that is the compiler. Here the ranges no longer overlap.
+
+**Latency (`--system … latency`).** The real services, measured for 20 s after 15 s of warm-up. Both versions got the load from the new MarketMaker, see below.
+
+| Load | | Before | After |
+| :--- | :--- | ---: | ---: |
+| 11,300 messages/s, 4,600 trades/s | Order → DB p50 | 4.53 ms (4.38–4.78) | 4.53 ms (4.37–4.62) |
+| | Order → DB p99 | 6.27 ms (5.59–16.41) | 6.00 ms (5.68–6.58) |
+| | Order → DB p99.9 | 19.30 ms (13.08–32.56) | 15.14 ms (13.24–20.61) |
+| | Match → DB p50 | 2.21 ms (2.10–2.35) | 2.21 ms (2.13–2.31) |
+| | Engine, CPU / memory | 12.7% / 209 MB | 12.7% / **138 MB** |
+| 101,300 messages/s, 44,000 trades/s | Order → DB p50 | 5.75 ms (5.41–6.02) | 5.54 ms (5.21–6.19) |
+| | Order → DB p99 | 33.48 ms (19.43–61.97) | 23.02 ms (17.28–38.65) |
+| | Order → DB p99.9 | 102.21 ms (67.74–112.27) | 67.11 ms (53.28–77.92) |
+| | Match → DB p50 | 3.23 ms (3.00–3.43) | 3.09 ms (2.81–3.56) |
+| | Engine, CPU / memory | 25.1% / 211 MB | 22.1% / **143 MB** |
+
+**The latency did not measurably change**: the ranges overlap. It consists of Kafka's and PostgreSQL's work, and rare delays depend on the disk, as described below.
+
+**Older tests, for regressions.**
+
+| | Before | After |
+| :--- | ---: | ---: |
+| Internal pipeline (`--real`), orders / sec, five runs | 791,476 (782,137–957,780) | **1,196,444** (899,538–1,248,813) |
+| Tick-to-trade (`--hft`), 1,000,000 resting orders, orders / sec, eleven runs | 4.09 M (3.82–4.64) | 3.93 M (2.30–4.45) |
+| `--hft` p50 of 1,000-order batch averages | 238 ns (207–252) | 246 ns (218–429) |
+| `--hft` p99 | 345 ns (292–375) | 363 ns (336–559) |
+| `MatchOrders` (BenchmarkDotNet, 1,000 orders), one run | 35.3 ± 1.4 ns | 37.0 ± 1.2 ns |
+
+With 1,000,000 resting orders the new version is not faster, and four of its eleven runs were clearly slower, in whole or in part. The table is then as large as before, and reserving all of its sizes takes twice the address space. The slow runs also occur in single passes with all optimizations compiled from the start, so it is not the compiler; where the memory ends up is the likely cause, but this was not proven. The engine allows 500,000 resting orders per instrument by default, and the simulated books are far smaller. `--hft` now runs once before it measures. Until then about a third of its result showed code that was not fully compiled yet, so its earlier figures are too low.
+
+What made the difference:
+
+* **The table of order IDs starts with 1,024 entries and doubles.** It was sized for the largest possible book, and entries are spread over it at random, so nearly every look-up waited for main memory. Growing moves eight entries with every new order, so there is no pause.
+* **Finished orders are found through one byte each.** Nearly every look-up there is for a new order, and reading the byte is enough to answer it.
+* **The hash of an order ID is computed once**, not once per table.
+* **The matching loop calls no delegates.** Its receiver is a struct that the compiler builds into the loop, which also saves two copies of every trade.
+* **The clock is read only for orders that trade**, once per order. All fills of an order still share one time.
+* **Threads no longer write next to what others read.** The positions of the consumer and the matching thread shared a cache line, and an order without trades is now completed without an atomic operation.
+
+**MarketMaker sent less than configured.** The clock behind .NET's timers advanced in steps of about 4 ms on this machine, and ticks in between were lost. With an interval of 1 ms it sent 2,807 messages/s instead of 10,000 and 25,252 instead of 100,000. It now looks at a precise clock and sends every batch that is due. Batches are filled with whole rounds of all three instruments, which is why 10,000 become 11,300.
+
+**What did not help:** sorting each batch by symbol before it goes to PostgreSQL (607,000–618,000 rows/s before, 582,000–615,000 after, four runs each) and the "C" collation for the index on symbol and time (580,000–628,000). PostgreSQL remains the largest user of the four CPUs in the whole system and the next limit.
+
+### The round before: rare delays, start-up and long runs
 
 **Before** is commit `1d5e816`. Five runs per version (ten for the whole system), alternating. The scripts are not part of the repository.
 
@@ -62,9 +157,9 @@ Measured by control group, PostgreSQL's files made up about 80% of the data wait
 
 **A full book.** (No longer the case: MarketMaker now simulates participants that cancel their orders.) MarketMaker never cancels, so its orders at the outer prices pile up. After about 45 s at 100,000 orders/s, or, by calculation, 7 minutes at the default load, the book holds its maximum of 500,000 orders, and about 12% of the orders are rejected from then on. The system keeps running, but this is a property of the generator to keep in mind.
 
-### The round before: a smaller index on the time
+### Two rounds before: a smaller index on the time
 
-**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, two rounds before".
+**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, three rounds before".
 
 | | Metric | Before | After |
 | :--- | :--- | ---: | ---: |
@@ -98,7 +193,7 @@ What did not help, in one to three runs each: turning off index deduplication, t
 
 **What is left: the index on symbol and time.** Without it as well the whole system reached 791,000 orders/s (769,000–852,000, three runs), against 721,000 (681,000–732,000) in the neighbouring runs. Then every search by symbol reads the whole table, so it is kept.
 
-### All services, two rounds before
+### All services, three rounds before
 
 **Before** is commit `12ffb14`. Five runs per version, alternating. The scripts are not part of the repository.
 
@@ -650,6 +745,17 @@ Earlier versions of this file reported 68.5 M orders/s tick-to-trade, 61.3 M ord
 ```bash
 # Level 0: tick-to-trade, risk check, percentiles (no infrastructure needed)
 dotnet run -c Release --project tests/Emporion.Benchmarks -- --hft
+
+# The simulated participants' orders and cancels in memory: order books, matching thread, percentiles
+dotnet run -c Release --project tests/Emporion.Benchmarks -- --flow
+
+# The same against the real services: throughput, latency, CPU and memory. Needs a running Kafka without
+# the topics "orders" and "trades", PostgreSQL and Redis, but not Docker. It uses a database of its own.
+# Add "load" or "latency", the number of runs and the number of messages to choose. To compare two
+# versions, build both and set EMPORION_SERVICES to the other one's "src" folder.
+dotnet build -c Release
+dotnet run -c Release --project tests/Emporion.Benchmarks -- --system localhost:9092 \
+  "Host=localhost;Username=postgres;Password=..." localhost:6379
 
 # Level 2: internal Protobuf + Channels pipeline
 dotnet run -c Release --project tests/Emporion.Benchmarks -- --real
