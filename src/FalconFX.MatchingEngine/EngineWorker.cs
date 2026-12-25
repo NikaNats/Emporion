@@ -33,7 +33,8 @@ public sealed class EngineWorker : BackgroundService
     private readonly record struct InstrumentConfig(
         OrderBook Book,
         PreTradeRiskChecker RiskChecker,
-        TradeRoute Route);
+        TradeRoute Route,
+        InstrumentDefinition Definition);
 
     /// <summary>All state a matching thread owns. Nothing here is shared with another shard.</summary>
     private sealed class MatchingShard
@@ -71,6 +72,9 @@ public sealed class EngineWorker : BackgroundService
         public int CurrentFills;
         public long CurrentFilledQuantity;
         public List<long>? CurrentSelfTradeCancels;
+
+        /// <summary>Set by whoever wants to see the books, answered by the matching thread.</summary>
+        public TaskCompletionSource<BookDepth[]>? DepthRequest;
 
         public Thread? Thread;
         public long OrdersProcessed;
@@ -181,7 +185,8 @@ public sealed class EngineWorker : BackgroundService
                 new PreTradeRiskChecker(
                     definition.MaxOrderQuantity, definition.MaxNotionalValue, definition.MaxPriceDeviation),
                 new TradeRoute(
-                    KafkaPartitioning.GetSymbolKey(definition.Symbol), Encoding.UTF8.GetBytes(definition.Symbol)));
+                    KafkaPartitioning.GetSymbolKey(definition.Symbol), Encoding.UTF8.GetBytes(definition.Symbol)),
+                definition);
         }
 
         _snapshotStore = new SnapshotStore(_options.SnapshotDirectory);
@@ -336,6 +341,35 @@ public sealed class EngineWorker : BackgroundService
     public ValueTask EnqueueOrderAsync(Order order, CancellationToken token = default)
         => EnqueueOrderAsync(new OrderEnvelope(order), token);
 
+    /// <summary>
+    ///     The best prices of every instrument. The matching threads copy them between two orders, so
+    ///     each book is consistent and nothing has to be locked. Cancelled once the engine stops.
+    /// </summary>
+    internal async Task<IReadOnlyList<BookDepth>> CaptureDepthAsync(CancellationToken token)
+    {
+        var captures = Array.ConvertAll(_shards, shard =>
+        {
+            var request = new TaskCompletionSource<BookDepth[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            request = Interlocked.CompareExchange(ref shard.DepthRequest, request, null) ?? request;
+            // Checked after the request is visible: either this or Shutdown cancels it.
+            if (shard.Completion.Task.IsCompleted) request.TrySetCanceled(CancellationToken.None);
+            return request.Task;
+        });
+        var books = await Task.WhenAll(captures).WaitAsync(token).ConfigureAwait(false);
+        return [.. books.SelectMany(b => b)];
+    }
+
+    private static void AnswerDepthRequest(MatchingShard shard)
+    {
+        if (Interlocked.Exchange(ref shard.DepthRequest, null) is not { } request) return;
+
+        var books = new BookDepth[shard.Instruments.Count];
+        var count = 0;
+        foreach (var (symbol, instrument) in shard.Instruments)
+            books[count++] = BookDepth.Of(symbol, instrument.Book);
+        request.TrySetResult(books);
+    }
+
     /// <summary>Called by KafkaWorker on shutdown so the matching loops can drain to completion.</summary>
     public void CompleteInput()
     {
@@ -462,6 +496,7 @@ public sealed class EngineWorker : BackgroundService
                 }
 
                 shard.Trades.Flush();
+                if (Volatile.Read(ref shard.DepthRequest) is not null) AnswerDepthRequest(shard);
 
                 // Exit only once KafkaWorker/StopAsync completed the input and it was drained.
                 if (queue.IsDrained) break;
@@ -562,6 +597,7 @@ public sealed class EngineWorker : BackgroundService
         finally
         {
             shard.Completion.TrySetResult();
+            Interlocked.Exchange(ref shard.DepthRequest, null)?.TrySetCanceled(CancellationToken.None);
         }
     }
 
@@ -592,6 +628,7 @@ public sealed class EngineWorker : BackgroundService
         ticket.Seal(shard.CurrentFills);
 
         if (_snapshotCapture is not null) ContinueSnapshot(SnapshotChunksPerOrder);
+        if (Volatile.Read(ref shard.DepthRequest) is not null) AnswerDepthRequest(shard);
 
         // Cancels and skips count too: they change the book or the replay position.
         if ((++shard.EnvelopesSinceSnapshot & SnapshotClockCheckMask) == 0 ||
@@ -655,6 +692,9 @@ public sealed class EngineWorker : BackgroundService
             return;
         }
 
+        if (order.ExecutionType == OrderExecutionType.Market)
+            order = LimitMarketOrder(in order, referencePrice, instrument.Definition);
+
         shard.CurrentActivity = activity;
         shard.CurrentTicket = ticket;
         shard.CurrentFilledQuantity = 0;
@@ -676,6 +716,22 @@ public sealed class EngineWorker : BackgroundService
             shard.CurrentFilledQuantity,
             rests ? order.RemainingQuantity - shard.CurrentFilledQuantity : 0,
             shard.CurrentSelfTradeCancels));
+    }
+
+    /// <summary>
+    ///     A market order takes the best price, but only as far from it as other orders may be priced.
+    ///     Exchanges do the same: in a thin book it would otherwise trade at any price that somebody
+    ///     left there. What cannot trade within that distance is cancelled.
+    /// </summary>
+    private static Order LimitMarketOrder(in Order order, long bestPrice, InstrumentDefinition definition)
+    {
+        if (bestPrice <= 0) return order; // nothing to trade with
+
+        var limit = order.Side == OrderSide.Buy
+            ? Math.Min(bestPrice + definition.MaxPriceDeviation, definition.MaxPrice)
+            : Math.Max(bestPrice - definition.MaxPriceDeviation, definition.MinPrice);
+        return new Order(order.Id, order.Side, limit, order.OriginalQuantity, order.AccountId, order.Symbol,
+            OrderExecutionType.ImmediateOrCancel);
     }
 
     private static bool SelectInstrument(string? symbol, MatchingShard shard)

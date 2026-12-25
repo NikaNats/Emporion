@@ -7,21 +7,20 @@ using static FalconFX.ServiceDefaults.Librdkafka;
 
 namespace FalconFX.MarketMaker;
 
-/// <summary>Writes the orders of one symbol to the order log. Not thread-safe.</summary>
+/// <summary>Writes orders to the order log. Not thread-safe.</summary>
 internal sealed unsafe class OrderFeed : NativeProducer
 {
     private readonly ILogger _logger;
-    private readonly byte[] _symbolUtf8;
-    private readonly long _key;
+    private readonly Dictionary<string, (long Key, byte[] Utf8)> _symbols;
     private readonly Batch _batch;
 
-    public OrderFeed(ProducerConfig config, string symbol, ILogger logger)
+    public OrderFeed(ProducerConfig config, IEnumerable<string> symbols, ILogger logger)
         : base(FailuresOnly(config), "orders", logger)
     {
         _logger = logger;
-        _symbolUtf8 = Encoding.UTF8.GetBytes(symbol);
         // All orders of a symbol share one partition, which keeps them in price-time order.
-        _key = KafkaPartitioning.GetSymbolKey(symbol);
+        _symbols = symbols.ToDictionary(
+            s => s, s => (KafkaPartitioning.GetSymbolKey(s), Encoding.UTF8.GetBytes(s)), StringComparer.Ordinal);
         _batch = new Batch(this);
     }
 
@@ -29,10 +28,13 @@ internal sealed unsafe class OrderFeed : NativeProducer
     ///     Accepts an order. It may be held back until <see cref="Flush" />. While the client's buffer is
     ///     full this waits, at most until the oldest messages expire.
     /// </summary>
-    /// <param name="order">Reused by the caller; its symbol is not read.</param>
+    /// <param name="order">Reused by the caller. Its symbol must be one of the constructor's.</param>
     /// <param name="activity">Sent along if it is sampled.</param>
     public void Add(SubmitOrderRequest order, Activity? activity)
-        => _batch.Add(_key, OrderMessage.Encode(order, 0, _symbolUtf8, _batch.NextValue), 0, activity);
+    {
+        var (key, utf8) = _symbols[order.Symbol];
+        _batch.Add(key, OrderMessage.Encode(order, 0, utf8, _batch.NextValue), 0, activity);
+    }
 
     public void Flush() => _batch.Flush();
 

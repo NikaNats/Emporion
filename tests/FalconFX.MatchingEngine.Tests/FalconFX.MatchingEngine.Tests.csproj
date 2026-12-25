@@ -25,6 +25,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\FalconFX.MatchingEngine\FalconFX.MatchingEngine.csproj" />
+    <ProjectReference Include="..\..\src\FalconFX.MarketMaker\FalconFX.MarketMaker.csproj" />
     <ProjectReference Include="..\..\src\FalconFX.Protos\FalconFX.Protos.csproj" />
   </ItemGroup>
 

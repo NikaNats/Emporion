@@ -38,7 +38,7 @@ enum OrderType {
 message SubmitOrderRequest {
   int64 id = 1;          // Unique per account; a recently used ID is rejected as a duplicate
   int32 side = 2;        // 1 = Buy, 2 = Sell
-  int64 price = 3;       // In the instrument's own price ticks (see InstrumentCatalog): EURUSD 90..110
+  int64 price = 3;       // In the instrument's own price ticks (see InstrumentCatalog): EURUSD 1..199
   int64 quantity = 4;
   string symbol = 5;     // e.g. "EURUSD"
   int64 account_id = 6;  // Required for Self-Trade Prevention
@@ -81,4 +81,18 @@ message TradeExecuted {
   sfixed64 log_id = 8;  // Identifies the orders topic, because offsets restart in a new topic
   int64 maker_account_id = 9;
   int64 taker_account_id = 10;
+}
+
+message PriceLevel {
+  int64 price = 1;     // Scaled price
+  int64 quantity = 2;  // Sum of all resting orders at this price
+}
+
+// The best prices of an order book (L2 market data). The engine publishes it to the Redis channel
+// "book_updates"; every message is complete and replaces the previous one.
+message OrderBookDepth {
+  string symbol = 1;
+  int64 last_price = 2;          // Last trade, or -1
+  repeated PriceLevel bids = 3;  // Highest price first
+  repeated PriceLevel asks = 4;  // Lowest price first
 }

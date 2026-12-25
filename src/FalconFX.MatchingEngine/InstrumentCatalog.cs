@@ -17,7 +17,8 @@ internal static class InstrumentCatalog
 
     public static readonly IReadOnlyList<InstrumentDefinition> All =
     [
-        new(DefaultSymbol, 90, 110, 10_000, 10_000_000, 10),
+        // One tick is one pip and 100 is 1.1000, so this is 1.0901 .. 1.1099.
+        new(DefaultSymbol, 1, 199, 10_000, 10_000_000, 50),
         new("USDJPY", 10_000, 15_000, 10_000, 200_000_000, 500),
         // Scaled in $1 ticks ($50,000 .. $150,000 -> 100,001 levels <= 262,144).
         new("BTCUSD", 50_000, 150_000, 1_000, 200_000_000, 5_000)

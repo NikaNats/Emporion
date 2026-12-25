@@ -1,0 +1,75 @@
+using FalconFX.MatchingEngine.Models;
+using FluentAssertions;
+using static FalconFX.MatchingEngine.Tests.EngineTestHelpers;
+
+namespace FalconFX.MatchingEngine.Tests.Unit;
+
+/// <summary>Order book depth and the price limit of market orders, as the running engine applies them.</summary>
+public class MarketDataTests
+{
+    private static Order Order(long id, OrderSide side, long price, long quantity,
+        OrderExecutionType type = OrderExecutionType.Limit)
+        => new(id, side, price, quantity, accountId: id, symbol: "USDJPY", executionType: type);
+
+    [Fact]
+    public async Task Depth_ShouldAddUpTheOrdersOfEachPrice()
+    {
+        using var engine = CreateEngine(new FakeTradeProducer());
+        await engine.StartAsync(CancellationToken.None);
+        await engine.SubmitAsync(Order(1, OrderSide.Buy, 12_000, 5));
+        await engine.SubmitAsync(Order(2, OrderSide.Buy, 12_000, 7));
+        await engine.SubmitAsync(Order(3, OrderSide.Buy, 11_990, 1));
+        await engine.SubmitAsync(Order(4, OrderSide.Sell, 12_010, 9));
+        await engine.SubmitAsync(Order(5, OrderSide.Sell, 12_000, 6)); // takes 5 + 1
+
+        var books = await engine.CaptureDepthAsync(TestContext.Current.CancellationToken).WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
+
+        books.Select(b => b.Symbol).Should().BeEquivalentTo(InstrumentCatalog.All.Select(i => i.Symbol));
+        var book = books.Single(b => b.Symbol == "USDJPY");
+        book.LastPrice.Should().Be(12_000);
+        book.Bids.Should().Equal(new BookLevel(12_000, 6), new BookLevel(11_990, 1));
+        book.Asks.Should().Equal(new BookLevel(12_010, 9));
+        books.Single(b => b.Symbol == "EURUSD").Bids.Should().BeEmpty();
+
+        var message = DepthPublisher.ToMessage(book);
+        message.Bids.Select(l => (l.Price, l.Quantity)).Should().Equal((12_000, 6), (11_990, 1));
+        await engine.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Depth_ShouldBeCancelledWhenTheEngineHasStopped()
+    {
+        using var engine = CreateEngine(new FakeTradeProducer());
+        await engine.StartAsync(CancellationToken.None);
+        await engine.StopAsync(CancellationToken.None);
+
+        var capture = async () =>
+            await engine.CaptureDepthAsync(TestContext.Current.CancellationToken).WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
+
+        await capture.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Fact]
+    public async Task MarketOrder_ShouldNotTradeFarAwayFromTheBestPrice()
+    {
+        var trades = new System.Collections.Concurrent.ConcurrentQueue<Protos.TradeExecuted>();
+        using var engine = CreateEngine(new FakeTradeProducer { Trades = trades });
+        await engine.StartAsync(CancellationToken.None);
+        await engine.SubmitAsync(Order(1, OrderSide.Sell, 12_400, 1));
+        await engine.SubmitAsync(Order(2, OrderSide.Buy, 12_400, 1));
+        await engine.SubmitAsync(Order(3, OrderSide.Sell, 12_900, 5)); // was near the market once
+        await engine.SubmitAsync(Order(7, OrderSide.Sell, 12_600, 5)); // will be exactly at the limit
+        await engine.SubmitAsync(Order(4, OrderSide.Sell, 12_000, 1));
+        await engine.SubmitAsync(Order(5, OrderSide.Buy, 12_000, 1));
+        await engine.SubmitAsync(Order(6, OrderSide.Sell, 12_100, 5));
+        trades.Clear();
+
+        var ack = await engine.SubmitAsync(Order(8, OrderSide.Buy, 0, 20, OrderExecutionType.Market));
+
+        ack.Accepted.Should().BeTrue();
+        ack.FilledQuantity.Should().Be(10);
+        ack.RestingQuantity.Should().Be(0);
+        await engine.StopAsync(CancellationToken.None);
+        trades.Select(t => t.Price).Should().Equal(12_100, 12_600);
+    }
+}

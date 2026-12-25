@@ -48,6 +48,7 @@ public class AppHostProgram
         var matchingEngine = builder.AddDotnetProject("matching-engine",
                 "../FalconFX.MatchingEngine/FalconFX.MatchingEngine.csproj")
             .WithReference(kafka)
+            .WithReference(redis) // order book depth for the Gateway
             .WaitFor(kafka);
 
         // Snapshots live in the build output, so a clean build deletes them. The order flow here is

@@ -6,6 +6,9 @@ namespace FalconFX.Gateway.Hubs;
 public interface IMarketClient
 {
     Task ReceiveMarketUpdate(string symbol, long price);
+
+    /// <summary>The complete visible order book of one symbol; replaces the previous one.</summary>
+    Task ReceiveOrderBook(OrderBookView book);
 }
 
 public sealed class MarketHub : Hub<IMarketClient>
@@ -14,8 +17,12 @@ public sealed class MarketHub : Hub<IMarketClient>
 
     private readonly LatestPrices? _latestPrices;
 
-    public MarketHub(ILogger<MarketHub> logger, LatestPrices? latestPrices = null)
+    private readonly LatestBooks? _latestBooks;
+
+    public MarketHub(
+        ILogger<MarketHub> logger, LatestPrices? latestPrices = null, LatestBooks? latestBooks = null)
     {
+        _latestBooks = latestBooks;
         _logger = logger;
         _latestPrices = latestPrices;
     }
@@ -25,9 +32,10 @@ public sealed class MarketHub : Hub<IMarketClient>
         await base.OnConnectedAsync();
         _logger.LogClientConnected(Context.ConnectionId);
 
-        if (_latestPrices is null) return;
-        foreach (var (symbol, price) in _latestPrices.All)
+        foreach (var (symbol, price) in _latestPrices?.All ?? [])
             await Clients.Caller.ReceiveMarketUpdate(symbol, price);
+        foreach (var book in _latestBooks?.All ?? [])
+            await Clients.Caller.ReceiveOrderBook(book);
     }
 
     public override async Task OnDisconnectedAsync(Exception? exception)

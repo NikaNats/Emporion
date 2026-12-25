@@ -7,9 +7,8 @@ using FalconFX.ServiceDefaults;
 namespace FalconFX.MarketMaker;
 
 /// <summary>
-///     Ultra-low latency, high-throughput Market Maker worker node.
-///     Generates high-frequency synthetic order streams using buffer-reusing
-///     serialization and deterministic Kafka key partitioning.
+///     Sends the orders of all simulated participants to the engine and tells them about the trades.
+///     What the participants do is decided in <see cref="SimulatedMarket" />.
 /// </summary>
 public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : BackgroundService
 {
@@ -53,8 +52,9 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
         // 2. Build Security-Hardened & HFT-Tuned Kafka Producer Configuration
         var producerConfig = BuildProducerConfig(_config);
 
-        const string defaultSymbol = "EURUSD";
-        using var feed = new OrderFeed(producerConfig, defaultSymbol, _logger);
+        using var feed = new OrderFeed(producerConfig, SimulatedInstrument.All.Select(i => i.Symbol), _logger);
+        var trades = new TradeFeed(_config, _logger);
+        var tradesTask = trades.RunAsync(stoppingToken);
 
         _logger.LogProducerStarted();
 
@@ -64,10 +64,16 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
         var idGenerator = new SnowflakeIdGenerator(nodeId);
 
         long ordersSent = 0;
-        var rng = new XorShift64((ulong)DateTime.UtcNow.Ticks);
-        var request = new SubmitOrderRequest { Quantity = 10, Symbol = defaultSymbol };
-        // Offered load is about BatchSize / BatchIntervalMs orders per millisecond (10,000/s by
-        // default). An interval of 0 removes the pacing and produces as fast as Kafka accepts.
+        var sink = new CountingSink(feed);
+        // A fixed seed makes the participants' decisions repeatable, apart from when trades arrive.
+        var seed = _config.GetValue<ulong?>("MarketMaker:Seed") ?? (ulong)DateTime.UtcNow.Ticks;
+        var markets = SimulatedInstrument.All
+            .Select((instrument, i) => new SimulatedMarket(instrument, sink, idGenerator.NextId, seed + (ulong)i * 7919))
+            .ToArray();
+        var bySymbol = markets.Zip(SimulatedInstrument.All).ToDictionary(m => m.Second.Symbol, m => m.First);
+
+        // Offered load is about BatchSize / BatchIntervalMs orders and cancels per millisecond
+        // (10,000/s by default). An interval of 0 removes the pacing and produces as fast as Kafka accepts.
         var batchSize = _config.GetValue<int?>("MarketMaker:BatchSize") ?? DefaultBatchSize;
         var batchIntervalMs = _config.GetValue<int?>("MarketMaker:BatchIntervalMs") ?? DefaultBatchIntervalMs;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
@@ -81,9 +87,17 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
             while (!stoppingToken.IsCancellationRequested)
             {
                 var sentBefore = ordersSent;
-                SendBatch(feed, batchSize, request, idGenerator, ref rng);
-                ordersSent += batchSize;
-                OrdersProducedCounter.Add(batchSize);
+                while (trades.TryRead(out var trade))
+                    if (bySymbol.TryGetValue(trade.Symbol, out var market))
+                        market.OnTrade(in trade);
+
+                sink.Count = 0;
+                while (sink.Count < batchSize)
+                    foreach (var market in markets)
+                        market.Step();
+                feed.Flush();
+                ordersSent += sink.Count;
+                OrdersProducedCounter.Add(sink.Count);
 
                 if (ordersSent / StatsReportInterval != sentBefore / StatsReportInterval)
                     _logger.LogOrdersSent(ordersSent);
@@ -110,6 +124,9 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
             _logger.LogFlushingProducer();
             try
             {
+                // Nobody would look after these orders any more.
+                foreach (var market in markets) market.CancelAll();
+                feed.Flush();
                 if (!feed.WaitForDelivery(TimeSpan.FromSeconds(5)))
                     _logger.LogFlushError("some orders were not confirmed within 5 s");
             }
@@ -118,27 +135,25 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
                 _logger.LogFlushError(ex.Message);
             }
 
+            await tradesTask.ConfigureAwait(false);
             _logger.LogServiceStopped(ServiceName);
         }
     }
 
-    private static void SendBatch(
-        OrderFeed feed, int count, SubmitOrderRequest request, SnowflakeIdGenerator ids, ref XorShift64 rng)
+    private sealed class CountingSink(OrderFeed feed) : IOrderSink
     {
-        for (var i = 0; i < count; i++)
+        public int Count;
+
+        public void Submit(SubmitOrderRequest order)
         {
             // Zero overhead when nobody is listening: 1% sampling in production.
             using var activity = ActivitySource.HasListeners()
                 ? ActivitySource.StartActivity("MarketMaker.ProduceOrder", ActivityKind.Producer)
                 : null;
 
-            request.Id = ids.NextId();
-            request.Side = rng.Next(1, 3); // 1 = Buy, 2 = Sell
-            request.Price = rng.Next(99, 102); // Tight spread
-            feed.Add(request, activity);
+            feed.Add(order, activity);
+            Count++;
         }
-
-        feed.Flush();
     }
 
     private ProducerConfig BuildProducerConfig(IConfiguration config)
@@ -160,7 +175,10 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
             QueueBufferingMaxMessages = 1_000_000,
             QueueBufferingMaxKbytes = 512_000,
             CompressionType = CompressionType.Lz4,
-            Acks = Acks.Leader,
+            // Keeps the sequence when a request is repeated: a cancel that overtakes its order would
+            // miss it, and the order would stay in the book for good.
+            Acks = Acks.All,
+            EnableIdempotence = true,
             MessageTimeoutMs = 5000,
             SocketTimeoutMs = 5000
         };
