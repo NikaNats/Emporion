@@ -285,7 +285,13 @@ public sealed class Worker : BackgroundService
                                                      RAISE NOTICE 'Keeping the primary key on "Trades"."Id"';
                                              END $key$;
                                              CREATE INDEX IF NOT EXISTS "IX_Trades_Symbol_Timestamp" ON "Trades" ("Symbol", "Timestamp");
-                                             CREATE INDEX IF NOT EXISTS "IX_Trades_Timestamp" ON "Trades" ("Timestamp");
+                                             -- Trades arrive almost in time order, so a block range index finds a
+                                             -- time range nearly as fast as a B-tree, and writing it costs almost
+                                             -- nothing. It cannot sort: for the newest trades of all symbols, ask
+                                             -- for a time range or go symbol by symbol through the index above.
+                                             CREATE INDEX IF NOT EXISTS "IX_Trades_Timestamp_Brin" ON "Trades"
+                                                 USING brin ("Timestamp") WITH (pages_per_range = 32, autosummarize = on);
+                                             DROP INDEX IF EXISTS "IX_Trades_Timestamp";
                                              """, stoppingToken).ConfigureAwait(false);
     }
 

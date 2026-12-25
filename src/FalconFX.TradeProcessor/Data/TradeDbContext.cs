@@ -20,7 +20,9 @@ public class TradeDbContext(DbContextOptions<TradeDbContext> options) : DbContex
             .HasIndex(t => new { t.Symbol, t.Timestamp });
 
         modelBuilder.Entity<TradeRecord>()
-            .HasIndex(t => t.Timestamp);
+            .HasIndex(t => t.Timestamp)
+            .HasDatabaseName("IX_Trades_Timestamp_Brin")
+            .HasMethod("brin");
     }
 }
 

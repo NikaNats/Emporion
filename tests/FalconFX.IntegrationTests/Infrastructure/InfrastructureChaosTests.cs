@@ -365,6 +365,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
                                                                "Timestamp" bigint NOT NULL,
                                                                "InsertedAt" timestamp with time zone NOT NULL
                                                            );
+                                                           CREATE INDEX "IX_Trades_Timestamp" ON "Trades" ("Timestamp");
                                                            INSERT INTO "Trades" VALUES (DEFAULT, 1, 1, 2, 100, 10, 'EURUSD', 1, now());
                                                            """))
         {
@@ -400,6 +401,17 @@ public class InfrastructureChaosTests : IAsyncLifetime
             Assert.Equal(expectedKey, await command.ExecuteScalarAsync(cancellationToken));
             await using var count = dataSource.CreateCommand("""SELECT count(*) FROM "Trades" """);
             Assert.Equal(1L + start, await count.ExecuteScalarAsync(cancellationToken));
+
+            // The time has one index, of the kind that costs almost nothing to write.
+            await using var timeIndex = dataSource.CreateCommand("""
+                                                                 SELECT string_agg(c.relname || ' ' || m.amname, ',')
+                                                                 FROM pg_index i
+                                                                 JOIN pg_class c ON c.oid = i.indexrelid
+                                                                 JOIN pg_am m ON m.oid = c.relam
+                                                                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                                                                 WHERE i.indrelid = '"Trades"'::regclass AND a.attname = 'Timestamp'
+                                                                 """);
+            Assert.Equal("IX_Trades_Timestamp_Brin brin", await timeIndex.ExecuteScalarAsync(cancellationToken));
         }
     }
 
