@@ -18,7 +18,7 @@ builder.AddFalconRateLimiting(maxConcurrentPerIp: 1_000);
 if (string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("redis")))
     throw new InvalidOperationException("Redis connection string 'redis' is missing.");
 
-builder.AddRedisClient("redis");
+builder.AddRedisClient("redis", settings => settings.DisableTracing = !KafkaTracing.IsEnabled(builder.Configuration));
 
 // Real readiness probe: Redis must answer PING within two seconds.
 builder.Services.AddHealthChecks()

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Confluent.Kafka;
 using FalconFX.Protos;
+using FalconFX.ServiceDefaults;
 using static FalconFX.ServiceDefaults.Librdkafka;
 
 namespace FalconFX.MatchingEngine;

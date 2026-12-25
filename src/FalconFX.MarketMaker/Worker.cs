@@ -15,10 +15,6 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
 {
     private const string ServiceName = "MarketMaker";
     private const string TopicName = "orders";
-    private static readonly TopicPartition OrdersPartition = new(TopicName, Partition.Any);
-
-    /// <summary>Shared and never modified; the client would otherwise allocate one per message.</summary>
-    private static readonly Headers NoHeaders = new();
     private const int DefaultBatchSize = 100;
     private const int DefaultBatchIntervalMs = 10;
     private const int StatsReportInterval = 50_000;
@@ -32,13 +28,6 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
 
     private readonly IConfiguration _config = config ?? throw new ArgumentNullException(nameof(config));
     private readonly ILogger<Worker> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-
-    // Cached delegate: one allocation instead of one closure per produced message
-    private readonly Action<DeliveryReport<long, SubmitOrderRequest>> _deliveryHandler = report =>
-    {
-        if (report.Error.IsError)
-            logger.LogProduceError(report.Error.Reason);
-    };
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -64,11 +53,8 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
         // 2. Build Security-Hardened & HFT-Tuned Kafka Producer Configuration
         var producerConfig = BuildProducerConfig(_config);
 
-        // 3. Construct Producer using Custom Fast Protobuf Serializer and Long Keys
-        using var producer = new ProducerBuilder<long, SubmitOrderRequest>(producerConfig)
-            .SetKeySerializer(ReusingInt64Serializer.Instance)
-            .SetValueSerializer(ReusingProtobufSerializer<SubmitOrderRequest>.Instance)
-            .Build();
+        const string defaultSymbol = "EURUSD";
+        using var feed = new OrderFeed(producerConfig, defaultSymbol, _logger);
 
         _logger.LogProducerStarted();
 
@@ -77,14 +63,9 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
         var nodeId = _config.GetValue<int?>("MarketMaker:NodeId") ?? 0;
         var idGenerator = new SnowflakeIdGenerator(nodeId);
 
-        // Deterministic symbol key: all EURUSD orders share one partition, preserving
-        // strict price/time (FIFO) priority even with a multi-partition orders topic.
-        const string defaultSymbol = "EURUSD";
-        var symbolPartitionKey = KafkaPartitioning.GetSymbolKey(defaultSymbol);
         long ordersSent = 0;
         var rng = new XorShift64((ulong)DateTime.UtcNow.Ticks);
-        var request = new SubmitOrderRequest();
-        var message = new Message<long, SubmitOrderRequest>();
+        var request = new SubmitOrderRequest { Quantity = 10, Symbol = defaultSymbol };
         // Offered load is about BatchSize / BatchIntervalMs orders per millisecond (10,000/s by
         // default). An interval of 0 removes the pacing and produces as fast as Kafka accepts.
         var batchSize = _config.GetValue<int?>("MarketMaker:BatchSize") ?? DefaultBatchSize;
@@ -100,59 +81,9 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
             while (!stoppingToken.IsCancellationRequested)
             {
                 var sentBefore = ordersSent;
-                for (var i = 0; i < batchSize; i++)
-                {
-                    // Zero overhead when nobody is listening: 1% sampling in production.
-                    using var activity = ActivitySource.HasListeners()
-                        ? ActivitySource.StartActivity("MarketMaker.ProduceOrder", ActivityKind.Producer)
-                        : null;
-
-                    var orderId = idGenerator.NextId();
-
-                    request.Id = orderId;
-                    request.Side = rng.Next(1, 3); // 1 = Buy, 2 = Sell
-                    request.Price = rng.Next(99, 102); // Tight spread
-                    request.Quantity = 10;
-                    request.Symbol = defaultSymbol;
-                    request.AccountId = 0;
-
-                    message.Key = symbolPartitionKey;
-                    message.Value = request;
-                    // Headers allocate, so only sampled orders carry a trace context.
-                    if (activity is { Recorded: true })
-                    {
-                        message.Headers = new Headers();
-                        KafkaTracing.Inject(activity, message.Headers);
-                    }
-                    else
-                    {
-                        message.Headers = NoHeaders;
-                    }
-
-                    // Never block shutdown forever when Kafka is unavailable and the buffer is full.
-                    while (!stoppingToken.IsCancellationRequested)
-                        try
-                        {
-                            producer.Produce(OrdersPartition, message, _deliveryHandler);
-                            ordersSent++;
-                            break;
-                        }
-                        catch (ProduceException<long, SubmitOrderRequest> ex)
-                            when (ex.Error.Code == ErrorCode.Local_QueueFull)
-                        {
-                            // Back-pressure, not an error: service the delivery queue and retry
-                            // the SAME order instead of silently skipping it.
-                            producer.Poll(TimeSpan.FromMilliseconds(10));
-                        }
-                        catch (ProduceException<long, SubmitOrderRequest> ex)
-                        {
-                            _logger.LogProduceError(ex.Error.Reason);
-                            break;
-                        }
-                }
-
-                producer.Poll(TimeSpan.Zero);
-                OrdersProducedCounter.Add(ordersSent - sentBefore);
+                SendBatch(feed, batchSize, request, idGenerator, ref rng);
+                ordersSent += batchSize;
+                OrdersProducedCounter.Add(batchSize);
 
                 if (ordersSent / StatsReportInterval != sentBefore / StatsReportInterval)
                     _logger.LogOrdersSent(ordersSent);
@@ -179,7 +110,8 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
             _logger.LogFlushingProducer();
             try
             {
-                producer.Flush(TimeSpan.FromSeconds(5));
+                if (!feed.WaitForDelivery(TimeSpan.FromSeconds(5)))
+                    _logger.LogFlushError("some orders were not confirmed within 5 s");
             }
             catch (Exception ex)
             {
@@ -188,6 +120,25 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
 
             _logger.LogServiceStopped(ServiceName);
         }
+    }
+
+    private static void SendBatch(
+        OrderFeed feed, int count, SubmitOrderRequest request, SnowflakeIdGenerator ids, ref XorShift64 rng)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            // Zero overhead when nobody is listening: 1% sampling in production.
+            using var activity = ActivitySource.HasListeners()
+                ? ActivitySource.StartActivity("MarketMaker.ProduceOrder", ActivityKind.Producer)
+                : null;
+
+            request.Id = ids.NextId();
+            request.Side = rng.Next(1, 3); // 1 = Buy, 2 = Sell
+            request.Price = rng.Next(99, 102); // Tight spread
+            feed.Add(request, activity);
+        }
+
+        feed.Flush();
     }
 
     private ProducerConfig BuildProducerConfig(IConfiguration config)
@@ -202,7 +153,7 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
         var producerConfig = new ProducerConfig
         {
             BootstrapServers = bootstrapServers,
-            LingerMs = 5,
+            LingerMs = 1, // orders are handed over in whole batches
             BatchSize = 512 * 1024,
             MessageMaxBytes = 900_000,
             BatchNumMessages = 10_000,
@@ -210,8 +161,6 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
             QueueBufferingMaxKbytes = 512_000,
             CompressionType = CompressionType.Lz4,
             Acks = Acks.Leader,
-            EnableDeliveryReports = true,
-            DeliveryReportFields = "none", // only the error is used
             MessageTimeoutMs = 5000,
             SocketTimeoutMs = 5000
         };
