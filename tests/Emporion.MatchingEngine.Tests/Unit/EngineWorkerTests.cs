@@ -57,6 +57,43 @@ public class EngineWorkerTests
     }
 
     [Fact]
+    public async Task Trades_ShouldCarryTheTimeAtWhichTheirOrderWasMatched()
+    {
+        var producer = new FakeTradeProducer { Trades = new() };
+        var engine = new EngineWorker(NullLogger<EngineWorker>.Instance, producer, enableSnapshot: false);
+        var token = TestContext.Current.CancellationToken;
+        var before = DateTime.UtcNow.Ticks;
+        await engine.StartAsync(token);
+
+        void Match(long firstId)
+        {
+            engine.EnqueueOrder(new Order(firstId, OrderSide.Sell, 100, 10));
+            engine.EnqueueOrder(new Order(firstId + 1, OrderSide.Sell, 101, 10));
+            engine.EnqueueOrder(new Order(firstId + 2, OrderSide.Buy, 101, 20));
+        }
+
+        Match(1);
+        await WaitForTradesAsync(2);
+        var between = DateTime.UtcNow.Ticks;
+        Match(4);
+        await WaitForTradesAsync(4);
+        await engine.StopAsync(token);
+
+        var times = producer.Trades.Select(t => t.Timestamp).ToArray();
+        times[0].Should().BeInRange(before, between);
+        times[1].Should().Be(times[0], "both are fills of one order");
+        times[2].Should().BeInRange(between, DateTime.UtcNow.Ticks);
+        times[3].Should().Be(times[2]);
+
+        async Task WaitForTradesAsync(int count)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (producer.ProducedCount < count && DateTime.UtcNow < deadline) await Task.Delay(5, token);
+            producer.ProducedCount.Should().Be(count);
+        }
+    }
+
+    [Fact]
     public async Task EngineWorker_ShouldGenerateSnowflakeTradeIds_UniqueAcrossRestarts()
     {
         // Wall-clock*1e6 IDs collide across nodes and NTP drift; Snowflake IDs do not.

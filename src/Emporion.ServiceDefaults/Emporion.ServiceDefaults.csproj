@@ -33,6 +33,7 @@
 		<InternalsVisibleTo Include="Emporion.MatchingEngine" />
 		<InternalsVisibleTo Include="Emporion.TradeProcessor" />
 		<InternalsVisibleTo Include="Emporion.MarketMaker" />
+		<InternalsVisibleTo Include="Emporion.Benchmarks" />
 		<InternalsVisibleTo Include="Emporion.MatchingEngine.Tests" />
 		<InternalsVisibleTo Include="Emporion.IntegrationTests" />
 	</ItemGroup>

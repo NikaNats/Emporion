@@ -7,6 +7,18 @@ namespace Emporion.MatchingEngine;
 
 public delegate void TradeCallback(Trade trade);
 
+/// <summary>
+///     Hears what an incoming order causes. As a struct it is compiled into the matching loop, which
+///     saves a call through a delegate and two copies of every trade.
+/// </summary>
+internal interface IMatchHandler
+{
+    void OnTrade(in Trade trade);
+
+    /// <summary>A resting order was cancelled because it belongs to the incoming order's account.</summary>
+    void OnSelfTradeCancel(long orderId);
+}
+
 public enum OrderResult : byte
 {
     Success = 0,
@@ -129,15 +141,30 @@ public sealed class OrderBook
     ///     <paramref name="onSelfTradeCancel" /> receives the ID of every resting order that is
     ///     cancelled because it belongs to the incoming order's account.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public OrderResult ProcessOrder(Order incomingOrder, TradeCallback onTrade, long timestampTicks = 0,
         Action<long>? onSelfTradeCancel = null)
     {
-        if (incomingOrder.RemainingQuantity <= 0 ||
+        var handler = new DelegateHandler(onTrade, onSelfTradeCancel);
+        return ProcessOrder(in incomingOrder, timestampTicks, ref handler);
+    }
+
+    private readonly struct DelegateHandler(TradeCallback onTrade, Action<long>? onSelfTradeCancel) : IMatchHandler
+    {
+        public void OnTrade(in Trade trade) => onTrade(trade);
+        public void OnSelfTradeCancel(long orderId) => onSelfTradeCancel?.Invoke(orderId);
+    }
+
+    /// <inheritdoc cref="ProcessOrder(Order, TradeCallback, long, Action{long})" />
+    internal OrderResult ProcessOrder<THandler>(in Order incomingOrder, long timestampTicks, ref THandler handler)
+        where THandler : struct, IMatchHandler
+    {
+        var remaining = incomingOrder.RemainingQuantity;
+        if (remaining <= 0 ||
             (incomingOrder.Side != OrderSide.Buy && incomingOrder.Side != OrderSide.Sell))
             return OrderResult.Rejected_InvalidOrder;
 
-        if (IsKnown(incomingOrder.Id, incomingOrder.AccountId))
+        var hash = PrimitiveOrderMap.Hash(incomingOrder.Id, incomingOrder.AccountId);
+        if (IsKnown(hash, incomingOrder.Id, incomingOrder.AccountId))
             return OrderResult.Rejected_DuplicateOrderId;
 
         // Only Market bypasses limit-price checks. IOC respects the limit and simply
@@ -157,7 +184,7 @@ public sealed class OrderBook
         var scaledPrice = incomingOrder.Price;
         var matchedAny = false;
 
-        while (incomingOrder.RemainingQuantity > 0 && (isBuy ? _askLevelCount : _bidLevelCount) > 0)
+        while (remaining > 0 && (isBuy ? _askLevelCount : _bidLevelCount) > 0)
         {
             var bestIndex = isBuy ? _bestAskIndex : _bestBidIndex;
             if (bestIndex == -1) break;
@@ -183,21 +210,20 @@ public sealed class OrderBook
             {
                 RemoveNode(oppositeBook, bestIndex, headIdx, !isBuy);
                 _pool.Return(headIdx);
-                _orderIndex.Remove(makerId, makerAccountId, out _);
-                _completed.Add(makerId, makerAccountId);
-                onSelfTradeCancel?.Invoke(makerId);
+                Complete(makerId, makerAccountId);
+                handler.OnSelfTradeCancel(makerId);
                 continue;
             }
 
-            var tradeQuantity = Math.Min(incomingOrder.RemainingQuantity, makerOrder.Quantity);
+            var tradeQuantity = Math.Min(remaining, makerOrder.Quantity);
 
             // Trigger Trade Execution Callback
             LastTradedPrice = bestPrice;
             matchedAny = true;
-            onTrade(new Trade(bestPrice, tradeQuantity, makerId, incomingOrder.Id, timestampTicks,
+            handler.OnTrade(new Trade(bestPrice, tradeQuantity, makerId, incomingOrder.Id, timestampTicks,
                 makerAccountId, incomingOrder.AccountId));
 
-            incomingOrder.RemainingQuantity -= tradeQuantity;
+            remaining -= tradeQuantity;
             _pool.Guard(headIdx);
             makerOrder.Quantity -= tradeQuantity;
             level.Quantity -= tradeQuantity;
@@ -207,25 +233,24 @@ public sealed class OrderBook
             {
                 RemoveNode(oppositeBook, bestIndex, headIdx, !isBuy);
                 _pool.Return(headIdx);
-                _orderIndex.Remove(makerId, makerAccountId, out _);
-                _completed.Add(makerId, makerAccountId);
+                Complete(makerId, makerAccountId);
             }
         }
 
         // Market and IOC orders never rest: any unfilled remainder is simply cancelled.
-        if (incomingOrder.RemainingQuantity > 0 &&
+        if (remaining > 0 &&
             incomingOrder.ExecutionType == OrderExecutionType.Limit)
         {
-            if (AddToBook(in incomingOrder, priceIndex)) return OrderResult.Success;
+            if (AddToBook(in incomingOrder, remaining, hash, priceIndex)) return OrderResult.Success;
 
             // Nothing happened to an order that could not even trade, so its ID stays usable.
             if (!matchedAny) return OrderResult.Rejected_PoolExhausted;
 
-            _completed.Add(incomingOrder.Id, incomingOrder.AccountId);
+            _completed.Add(hash, incomingOrder.Id, incomingOrder.AccountId);
             return OrderResult.PartiallyFilled_PoolExhausted;
         }
 
-        _completed.Add(incomingOrder.Id, incomingOrder.AccountId);
+        _completed.Add(hash, incomingOrder.Id, incomingOrder.AccountId);
         return OrderResult.Success;
     }
 
@@ -237,23 +262,33 @@ public sealed class OrderBook
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool CancelOrder(long orderId, long accountId = 0)
     {
-        if (!_orderIndex.Remove(orderId, accountId, out var nodeIdx)) return false;
+        var hash = PrimitiveOrderMap.Hash(orderId, accountId);
+        if (!_orderIndex.Remove(hash, orderId, accountId, out var nodeIdx)) return false;
 
         ref var node = ref _pool.Get(nodeIdx);
         var isBid = node.Side == (byte)OrderSide.Buy;
         RemoveNode(isBid ? _bids : _asks, node.PriceIndex, nodeIdx, isBid);
         _pool.Return(nodeIdx);
-        _completed.Add(orderId, accountId);
+        _completed.Add(hash, orderId, accountId);
         return true;
     }
 
     /// <summary>The order rests in the book, or finished recently. IDs are unique per account.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool IsKnown(long orderId, long accountId)
-        => _orderIndex.ContainsKey(orderId, accountId) || _completed.Contains(orderId, accountId);
+    private bool IsKnown(int hash, long orderId, long accountId)
+        => _orderIndex.ContainsKey(hash, orderId, accountId) || _completed.Contains(hash, orderId, accountId);
+
+    /// <summary>A resting order has left the book.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Complete(long orderId, long accountId)
+    {
+        var hash = PrimitiveOrderMap.Hash(orderId, accountId);
+        _orderIndex.Remove(hash, orderId, accountId, out _);
+        _completed.Add(hash, orderId, accountId);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool AddToBook(in Order order, int priceIndex)
+    private bool AddToBook(in Order order, long quantity, int hash, int priceIndex)
     {
         var isBuy = order.Side == OrderSide.Buy;
         var book = isBuy ? _bids : _asks;
@@ -268,14 +303,14 @@ public sealed class OrderBook
         node.Id = order.Id;
         node.AccountId = order.AccountId;
         node.Price = order.Price;
-        node.Quantity = order.RemainingQuantity;
+        node.Quantity = quantity;
         node.PriceIndex = priceIndex;
         node.Side = (byte)order.Side;
         node.Next = -1;
         node.Prev = -1;
 
-        _orderIndex.Set(order.Id, nodeIdx, order.AccountId);
-        level.Quantity += order.RemainingQuantity;
+        _orderIndex.Add(hash, order.Id, order.AccountId, nodeIdx);
+        level.Quantity += quantity;
 
         if (level.Head == -1)
         {
@@ -506,9 +541,10 @@ public sealed class OrderBook
         {
             var orderId = reader.ReadInt64();
             var accountId = reader.ReadInt64();
-            if (IsKnown(orderId, accountId))
+            var hash = PrimitiveOrderMap.Hash(orderId, accountId);
+            if (IsKnown(hash, orderId, accountId))
                 throw new InvalidDataException($"Snapshot lists order {orderId} twice.");
-            _completed.Add(orderId, accountId);
+            _completed.Add(hash, orderId, accountId);
         }
     }
 
@@ -534,11 +570,12 @@ public sealed class OrderBook
             var quantity = reader.ReadInt64();
             var side = (OrderSide)reader.ReadByte();
             var priceOffset = price - _minPrice;
+            var hash = PrimitiveOrderMap.Hash(id, accountId);
 
             // A partial restore would silently drop resting orders, so any bad entry fails the load.
             if ((ulong)priceOffset >= (ulong)_priceLevels || quantity <= 0 ||
-                side is not (OrderSide.Buy or OrderSide.Sell) || _orderIndex.ContainsKey(id, accountId) ||
-                !AddToBook(new Order(id, side, price, quantity, accountId), (int)priceOffset))
+                side is not (OrderSide.Buy or OrderSide.Sell) || _orderIndex.ContainsKey(hash, id, accountId) ||
+                !AddToBook(new Order(id, side, price, quantity, accountId), quantity, hash, (int)priceOffset))
                 throw new InvalidDataException(
                     $"Snapshot order {id} cannot be restored (price {price}, quantity {quantity}).");
         }

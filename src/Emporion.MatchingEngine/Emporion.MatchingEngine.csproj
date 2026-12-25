@@ -19,6 +19,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<InternalsVisibleTo Include="Emporion.Benchmarks" />
 		<InternalsVisibleTo Include="Emporion.MatchingEngine.Tests" />
 		<InternalsVisibleTo Include="Emporion.IntegrationTests" />
 	</ItemGroup>

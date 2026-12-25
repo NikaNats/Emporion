@@ -100,12 +100,10 @@ internal sealed class OrderQueue : IDisposable
         target.Price = order.Price;
         target.Quantity = order.Quantity;
         target.CorrelationId = order.CorrelationId;
-        target.Ticket.Seq = order.Ticket.Seq;
-        target.Ticket.Offset = order.Ticket.Offset;
+        target.Ticket.Assign(in order.Ticket);
         target.Action = order.Action;
         target.Side = order.Side;
         target.ExecutionType = order.ExecutionType;
-        if (!ReferenceEquals(target.Ticket.Window, order.Ticket.Window)) target.Ticket.Window = order.Ticket.Window;
         if (!ReferenceEquals(target.Symbol, order.Symbol)) target.Symbol = order.Symbol;
         if (!ReferenceEquals(target.OnProcessed, order.OnProcessed)) target.OnProcessed = order.OnProcessed;
         if (!ReferenceEquals(target.Details, order.Details)) target.Details = order.Details;
