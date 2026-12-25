@@ -82,11 +82,21 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
         using var batchTimer = batchIntervalMs > 0
             ? new PeriodicTimer(TimeSpan.FromMilliseconds(batchIntervalMs))
             : null;
+        var pacer = new BatchPacer(TimeSpan.FromMilliseconds(batchIntervalMs));
+        var started = Stopwatch.GetTimestamp();
 
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
+                // PeriodicTimer wakes up more regularly than Task.Delay, and the pacer makes up for the
+                // ticks it leaves out.
+                if (batchTimer is null)
+                    await Task.Yield();
+                else
+                    while (!pacer.TryStartBatch(Stopwatch.GetElapsedTime(started)))
+                        await batchTimer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false);
+
                 var sentBefore = ordersSent;
                 while (trades.TryRead(out var trade))
                     if (bySymbol.TryGetValue(trade.Symbol, out var market))
@@ -102,13 +112,6 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
 
                 if (ordersSent / StatsReportInterval != sentBefore / StatsReportInterval)
                     _logger.LogOrdersSent(ordersSent);
-
-                // PeriodicTimer paces batches accurately; Task.Delay(1) snaps to ~15.6ms on
-                // Windows and would throttle the synthetic feed.
-                if (batchTimer is not null)
-                    await batchTimer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false);
-                else
-                    await Task.Yield();
             }
         }
         catch (OperationCanceledException)
