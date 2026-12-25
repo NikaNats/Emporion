@@ -171,7 +171,7 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 - **WaitForBrokerReady**: Health checks ensure Kafka is fully initialized before service startup.
 - **Topic Auto-Creation**: `EnsureTopicExistsAsync` creates six-partition topics with transient-error retry. They get one replica per broker, up to three; with three, a write needs two. Existing topics are never changed.
 - **Delivery-Confirmed Offsets**: A contiguous per-partition watermark advances only after every trade from an order receives a successful broker delivery report. A permanent failure blocks that partition and faults the engine so it restarts from the last consistent snapshot.
-- **Atomic OrderBook Snapshots**: Every 100,000 orders or 5 seconds the matching thread copies book state and watermark offsets into a buffer; a pool thread waits up to 10 s for the covered trades to be delivery-confirmed, then writes, fsyncs and atomically renames the file. Kafka seeks to `snapshotOffset + 1` on replay.
+- **Atomic OrderBook Snapshots**: Every 5 seconds, or 1,000,000 orders, the matching thread fixes the watermark offsets and copies the books a few orders at a time between incoming ones, so the pause does not grow with the book; a pool thread waits up to 10 s for the covered trades to be delivery-confirmed, then writes, fsyncs and atomically renames the file. Kafka seeks to `snapshotOffset + 1` on replay.
 - **Explicit Partition Assignment**: The engine reads every partition itself instead of joining a consumer group, so no partition can move to an instance with empty books, and a restart after a crash does not wait for the old session to expire. A lock file refuses a second engine on the same snapshot directory. It does not stop a second engine that uses another directory.
 - **Snapshot Source Verification**: Before matching starts, the snapshot is checked against the `orders` topic ID and watermarks. A snapshot of a recreated topic is moved to `*.stale`. If orders are missing, or the snapshot itself is, the service stops so an operator can decide (see [Recovery](#recovery)).
 - **Durable gRPC Orders**: gRPC orders are written to the `orders` topic and acknowledged only after the engine has read them back and executed them. `StreamOrders` carries one order per message; `StreamOrderBatches` carries hundreds and is about six times as fast. Both acknowledge every order.
@@ -201,10 +201,12 @@ Medians of repeated runs, with the range in brackets. Measured 2026-12-24 and 20
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| **Whole system, sustained** | ~704,000 orders/sec (565,000–763,000) | 4,000,000 waiting orders through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, 1,779,066 trades stored |
-| **Kafka to Kafka** | ~1,354,000 orders/sec (1,278,000–1,463,000) | The engine alone with the same orders |
+| **Whole system, sustained** | ~905,000 orders/sec (840,000–906,000) | 16,000,000 waiting orders through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, 7,112,632 trades stored |
+| **Whole system, short run** | ~724,000 orders/sec (680,000–777,000) | The same with 4,000,000 orders, right after the start; earlier versions of this table showed this value as sustained |
+| **Kafka to Kafka** | ~1,337,000 orders/sec (1,276,000–1,459,000) | The engine alone with the same orders, snapshots on |
 | **Order generator** (MarketMaker) | ~1,831,000 orders/sec (1,794,000–1,887,000) | Without its throttle, acknowledged by Kafka |
-| **Order → DB Latency (p50/p95/p99)** | 5.0 / 7.0 / 11.6 ms | At 10,000 orders/sec, from creating the order to the trade's row in PostgreSQL; excludes the commit |
+| **Order → DB Latency at ten times the load (p50/p99/p99.9)** | 6.8 / 10.7 / 37 ms | At 100,000 orders/sec with 500,000 resting orders. p99.9 varied between 13 and 134 ms with the disk |
+| **Order → DB Latency (p50/p99/p99.9)** | 4.8 / 6.6 / 11.4 ms | At 10,000 orders/sec, from creating the order to the trade's row in PostgreSQL; excludes the commit |
 | **gRPC, batches of 100** (`StreamOrderBatches`) | ~770,000 orders/sec (745,000–841,000) | 4,000,000 orders over 4 streams, each written to Kafka, executed and acknowledged; TLS, client on the same machine |
 | **gRPC, one order per message** (`StreamOrders`) | ~125,000 orders/sec (112,000–135,000) | The same with 1,000,000 orders |
 | **gRPC Round Trip (p50/p95/p99)** | 1.46 / 2.64 / 4.48 ms | At 10,000 orders/sec, until the acknowledgement; 0.74 / 0.93 / 1.11 ms with a single order in flight |
@@ -214,6 +216,8 @@ Medians of repeated runs, with the range in brackets. Measured 2026-12-24 and 20
 | **Trade → DB Latency (p50/p95/p99)** | 2.1 / 3.5 / 5.2 ms | At 1,000 orders/sec, from the match to the row in PostgreSQL; excludes the commit |
 | **Trade → DB Latency under the burst** | 116 / 134 / 140 ms | Mostly queueing, right after the services started |
 | **Order Book (L1)** | ~35 ns/order, 0 B | BenchmarkDotNet, 1,000 mixed-price orders |
+| **Longest pause for a snapshot** | ~0.1 ms | Matching thread, 500,000 resting orders |
+| **Restart after `kill -9`** | ~3 s | At 100,000 orders/sec, until trades arrive without delay again; one run, no trade lost or stored twice |
 | **Tick-to-Trade (L0)** | ~3.5 M orders/sec, p50 252 ns | Risk check + match in a book of 1,000,000 orders; percentiles of 1,000-order batch averages |
 | **Matching Engine Thread** | ~1.7–1.8 M orders/sec, 0 B | Fed from memory; excludes Kafka and protobuf |
 | **Internal Pipeline (L2)** | ~784,000 orders/sec | Protobuf parsing + queue + engine thread; short run, includes JIT warm-up |
@@ -233,21 +237,38 @@ All four services for 15 seconds at 10,000 orders per second, about 4,500 trades
 
 ### Latest round, before and after
 
-Same machine, alternating, five runs per version and ten for the whole system. **Before** is commit `4abb03e`:
+This round looked at what earlier ones had not: rare delays, start-up and long runs. Same machine, five runs per version (ten for the whole system), alternating. **Before** is commit `1d5e816`:
 
 | | Before | After |
 |---|---:|---:|
-| Whole system, orders per second | 646,000 (526,000–695,000) | 704,000 (565,000–763,000) |
-| Kafka to PostgreSQL, trades per second | 387,000 (382,000–423,000) | 460,000 (396,000–472,000) |
-| Database log written for 2,000,000 trades | 725 MB | 581 MB |
-| Size of the index on the time | 43 MB | 48 KB |
-| Search for a time range (20,000 of 2,000,000 trades) | 1.7 ms | 1.7 ms |
-| **Newest 50 trades of all symbols** | **0.2 ms** | **144 ms** |
-| The same, limited to a recent time range | 0.3 ms | 5.9 ms |
+| Longest pause of the matching thread for a snapshot of 500,000 orders | 6 ms | 0.1 ms |
+| Order → database p99 at 100,000 orders/s | 16.2 ms (13.1–22.8) | 10.7 ms (9.0–13.6) |
+| Order → database, worst order of a typical second | 25 ms | 10 ms |
+| Order → database p99.9 | 29 ms (21–45) | 37 ms (13–134) |
+| Engine with snapshots on, orders per second | 1,085,000 (1,019,000–1,148,000) | 1,337,000 (1,276,000–1,459,000) |
+| Whole system without snapshots, orders per second | 737,000 (653,000–775,000) | 724,000 (680,000–777,000) |
 
-The speed of the machine varied during the day, so the ranges are wide. Comparing neighbouring runs, the new version was faster in nine of ten pairs, by 9% in the median.
+The engine used to stop while it copied the whole book for a snapshot, longer with every resting order. Now it copies a few orders at a time between incoming ones. Snapshots are also written less often under heavy load, so a crash at the highest rates replays up to 1,000,000 orders instead of 100,000, which takes about a second.
 
-The gain comes from a much smaller kind of index (BRIN) on the time of a trade. **The price is the row in bold:** such an index finds a time range, but cannot sort. Nothing in this repository asks for the newest trades of all symbols. If you do, add a time range to the query (`WHERE "Timestamp" > …`), or bring the old index back under another name, see [Upgrading](#-configuration). Latency at the default load, CPU, memory and the short burst did not change measurably. Rounds before this one are in [BENCHMARKS.md](BENCHMARKS.md).
+**p99.9 did not improve measurably.** It depends on the disk: when the system writes its collected data out, PostgreSQL waits for its log, sometimes for 100 ms. In four minutes at the same load both versions kept a constant memory size. Every service starts in under 2 seconds. Rounds before this one are in [BENCHMARKS.md](BENCHMARKS.md).
+
+**What would bring the next step** is hardware, not code: with PostgreSQL's log on a separate, very fast device p99.9 was 13 ms (12–32, three runs, log in memory as an experiment). On a single disk, two settings of the server help, see below.
+
+### Fewer rare delays on a Linux server
+
+About 80% of the data that Linux collects before writing it out are PostgreSQL's growing files. By default this happens all at once, about every 30 seconds, and PostgreSQL's log has to wait. Writing early and steadily avoids most of it. Order → database at 100,000 orders/s, eight runs each, `min_wal_size` set in both:
+
+| | Default | `vm.dirty_background_bytes` = 16 MB |
+|---|---:|---:|
+| p99 | 12.5 ms (10.6–21.7) | 10.7 ms (8.7–17.5) |
+| p99.9 | 63 ms (44–162) | 35 ms (13–52) |
+| Slowest order | 91 ms (59–200) | 49 ms (17–89) |
+
+```bash
+sudo sysctl -w vm.dirty_background_bytes=16777216   # the PostgreSQL host; add it to /etc/sysctl.d to keep it
+```
+
+Also start PostgreSQL with `min_wal_size=4GB`, so that it reuses log files instead of creating new ones under load. This keeps 4 GB of disk space occupied. Without it the first setting showed no clear gain (75 and 55 ms with widely overlapping ranges, five runs each). AppHost sets neither: the first applies to the whole machine, the second is too large for a development computer.
 
 ### gRPC orders, before and after
 
@@ -444,7 +465,7 @@ Each instrument has its own book and risk policy (see `InstrumentCatalog`): EURU
 
 ### Snapshot Durability
 
-A snapshot is attempted every 100,000 orders or 5 seconds and is not written while the covered deliveries are unconfirmed or faulted. The directory is set by `Engine:SnapshotDirectory` / `FALCONFX_SNAPSHOT_DIR` (mount a persistent volume there in production) and defaults to the service binary directory. A snapshot is only usable while the Kafka log it refers to survives, so outside benchmark mode AppHost keeps Kafka and PostgreSQL on data volumes. `BENCHMARK_MODE=true` disables snapshots and uses ephemeral infrastructure so benchmark `TRUNCATE` can never touch developer data.
+A snapshot is attempted every 5 seconds or 1,000,000 orders and is not written while the covered deliveries are unconfirmed or faulted. The directory is set by `Engine:SnapshotDirectory` / `FALCONFX_SNAPSHOT_DIR` (mount a persistent volume there in production) and defaults to the service binary directory. A snapshot is only usable while the Kafka log it refers to survives, so outside benchmark mode AppHost keeps Kafka and PostgreSQL on data volumes. `BENCHMARK_MODE=true` disables snapshots and uses ephemeral infrastructure so benchmark `TRUNCATE` can never touch developer data.
 
 ### Recovery
 
@@ -549,7 +570,7 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ gRPC abort with queued orders, late delivery callbacks, wrap-around ring growth with non-zero head, sharded-mode matching/drain cleanup
 - ✅ Identical trades after replay, missing-snapshot policy, acknowledged gRPC orders surviving the loss of engine state
 - ✅ Wire decoders against the official protobuf parser, lock-free queue with concurrent producers
-- ✅ Snapshot restore, quarantine and delivery waiting; engine restart against a real broker
+- ✅ Snapshot restore, quarantine and delivery waiting, consistent copies while the book changes; engine restart against a real broker
 - ✅ Cancel ownership, order validation, gRPC back-pressure and rate limiting, fail-closed Kafka security
 - ✅ No per-order allocation on the matching thread (stub producer)
 - ✅ Batched gRPC orders: one acknowledgement each and in order, none held back while a client is quiet

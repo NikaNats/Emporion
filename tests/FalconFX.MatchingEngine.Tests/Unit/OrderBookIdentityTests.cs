@@ -92,6 +92,54 @@ public class OrderBookIdentityTests
     }
 
     [Fact]
+    public void Capture_ShouldHoldTheStateItBeganWith_WhileTheBookChanges()
+    {
+        for (var seed = 1; seed <= 30; seed++)
+        {
+            var random = new Random(seed);
+            var book = new OrderBook(poolSize: 2_000, completedOrderWindow: 50);
+            var nextId = 0;
+
+            void Change(int orders)
+            {
+                for (var i = 0; i < orders; i++)
+                {
+                    if (random.Next(3) == 0)
+                        book.CancelOrder(random.Next(Math.Max(1, nextId - 1_500), nextId + 1), 1);
+                    var side = random.Next(2) == 0 ? OrderSide.Buy : OrderSide.Sell;
+                    var price = side == OrderSide.Buy ? random.Next(95, 101) : random.Next(100, 106);
+                    book.ProcessOrder(new Order(++nextId, side, price, random.Next(1, 20), 1 + nextId % 2), Ignore);
+                }
+            }
+
+            for (var round = 0; round < 5; round++)
+            {
+                Change(random.Next(0, 1_500));
+                book.BeginCapture();
+                while (!book.ContinueCapture(int.MaxValue)) { }
+
+                var expected = Written(book);
+
+                book.BeginCapture();
+                Change(random.Next(0, 5));
+                while (!book.ContinueCapture(1)) Change(random.Next(0, 60));
+                Change(100);
+
+                Written(book).Should().Equal(expected);
+            }
+        }
+
+        static byte[] Written(OrderBook book)
+        {
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream);
+            book.WriteCapture(writer);
+            writer.Flush();
+            return stream.ToArray();
+        }
+    }
+
+    [Fact]
     public void SameId_OfDifferentAccounts_ShouldBeIndependent()
     {
         var book = new OrderBook();

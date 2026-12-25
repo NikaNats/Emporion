@@ -7,11 +7,64 @@ The [current results](#current-results-2026-12-25) come from a cloud container. 
 > **Environment:** cloud container, 4 vCPUs of an Intel Xeon at 2.10 GHz, 16 GB, Ubuntu 24.04 | .NET SDK 11.0.101, runtime 11.0.1  
 > **Shared by everything:** the broker, the database and the load generator run in the same container.  
 > One benchmark at a time, Release, medians with (min–max).  
-> The latest round, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
+> The latest two rounds, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
 
-### Latest round: a smaller index on the time
+### Latest round: rare delays, start-up and long runs
 
-**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, the round before".
+**Before** is commit `1d5e816`. Five runs per version (ten for the whole system), alternating. The scripts are not part of the repository.
+
+**Latency, order → DB.** The four real services with snapshots on. At 100,000 orders/s the measurement of 25 s starts after 40 s, when 500,000 orders rest in the book, its maximum.
+
+| Load | | Before | After |
+| :--- | :--- | ---: | ---: |
+| 100,000 orders/s | p50 | 7.15 ms (6.55–7.83) | 6.84 ms (6.60–7.20) |
+| | p99 | 16.23 ms (13.14–22.76) | **10.69 ms** (8.99–13.61) |
+| | p99.9 | 28.61 ms (21.22–44.56) | 37.02 ms (12.64–134.42) |
+| | Worst order of a second, median | 25 ms (20–25) | **10 ms** (10–11) |
+| | Engine, CPU % of a core | 21.7 (19.0–23.0) | 18.0 (17.3–19.6) |
+| 10,000 orders/s | p50 | 4.96 ms (4.74–5.12) | 4.77 ms (4.71–5.03) |
+| | p99 | 6.93 ms (6.48–7.66) | 6.64 ms (6.41–7.28) |
+| | p99.9 | 15.23 ms (7.64–25.04) | 11.38 ms (7.46–22.20) |
+
+**Full load, 4,000,000 waiting orders.**
+
+| | Metric | Before | After |
+| :--- | :--- | ---: | ---: |
+| Engine, snapshots on | Orders / sec | 1,085,482 (1,018,589–1,148,435) | **1,336,898** (1,275,510–1,459,321) |
+| | CPU time, startup included | 9.2 s (8.6–9.6) | 7.7 s (7.0–8.0) |
+| | Peak memory | 476 MB (468–484) | 474 MB (461–478) |
+| Engine, snapshots off | Orders / sec | 1,248,439 (1,216,915–1,267,829) | 1,257,071 (1,252,348–1,347,709) |
+| Whole system, snapshots off | Orders / sec | 737,184 (653,011–774,982) | 723,850 (680,026–777,313) |
+
+**Long run.** One run per version, four minutes at 100,000 orders/s, then `kill -9` for the engine. The p99 of the single minutes was 27–50 ms before and 13–23 ms after, the p99.9 119–227 ms and 58–86 ms. Memory stayed the same from the second minute on (engine about 210 MB, TradeProcessor about 155 MB). After the kill trades arrived without delay again after 2.3 s before and 3.1 s after; both versions stored more than 10,700,000 trades, each exactly once.
+
+**Start and stop.** From starting the process until it works: engine 1.3 s with 500,000 orders in its snapshot, TradeProcessor 1.8 s, Gateway 0.5 s. All stop in less than 0.4 s. Nothing was changed here.
+
+What made the difference:
+
+* **A snapshot no longer stops the engine.** It used to write the whole book into a buffer in one go, about 6 ms for 500,000 orders in isolation and longer under load. Now it notes where every price level begins and then copies 256 orders after each processed one. An order that changes before it was copied is copied first, so the snapshot still shows one moment. The longest pause in isolation is about 0.1 ms.
+* **Snapshots are written every 5 seconds or 1,000,000 orders**, not every 100,000. At 100,000 orders/s that was a file of 17 MB every second. The price: after a crash at the highest rates up to a million orders are replayed instead of a hundred thousand, which takes about a second.
+* **The TradeProcessor updates the index on the time itself, every 10 seconds.** Since the previous round PostgreSQL was asked to do this. Above roughly 10,000 trades/s it fell behind and wrote a line into its log for every part it missed, 20 per second in this test.
+
+**What limits p99.9 is the disk.** Every 15 to 30 seconds PostgreSQL waited up to 140 ms for its log to reach the disk, mostly while the operating system wrote 150 to 250 MB of collected data. The same disk needed at most 18 ms without load. Letting Kafka (`log.flush.interval.ms`) or PostgreSQL (`backend_flush_after`) write out earlier did not help in one run each. With the log in memory, an experiment that would lose data in a power failure, p99.9 was 12.9 ms (12.1–31.9, three runs) and the whole system reached 724,000 orders/s (713,000–779,000), no clear gain. A separate fast disk for PostgreSQL's log is therefore the next step for rare delays, and more CPU cores for the throughput.
+
+**Follow-up: what else was tried** on this version, without changing the code:
+
+| Attempt | Result |
+| :--- | :--- |
+| Longer test, 16,000,000 orders, room for 2,500,000 resting ones | The whole system sustains **904,821** orders/s (840,204–906,428, five runs). The usual 4,000,000 orders take about five seconds, and much of that is start-up |
+| `vm.dirty_background_bytes` = 16 MB, with `min_wal_size` = 4 GB in both | p99.9 at 100,000 orders/s 63 → **35 ms** (44–162 and 13–52, eight runs each). See the README |
+| The same without `min_wal_size` | 75 → 55 ms (43–183 and 27–199, five runs each), not clear |
+| No profile-guided optimization (`TieredPGO`) | About 5% faster in the short test (802,000 against 763,000 orders/s, five runs), 892,000 instead of 905,000 orders/s in the long one (five runs). Left on |
+| Index pages filled to 100% instead of 90% | 737,000 against 763,000 orders/s in the short test (five runs), no gain |
+
+Measured by control group, PostgreSQL's files made up about 80% of the data waiting to be written, Kafka's about 20%.
+
+**A full book.** MarketMaker never cancels, so its orders at the outer prices pile up. After about 45 s at 100,000 orders/s, or, by calculation, 7 minutes at the default load, the book holds its maximum of 500,000 orders, and about 12% of the orders are rejected from then on. The system keeps running, but this is a property of the generator to keep in mind.
+
+### The round before: a smaller index on the time
+
+**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, two rounds before".
 
 | | Metric | Before | After |
 | :--- | :--- | ---: | ---: |
@@ -45,7 +98,7 @@ What did not help, in one to three runs each: turning off index deduplication, t
 
 **What is left: the index on symbol and time.** Without it as well the whole system reached 791,000 orders/s (769,000–852,000, three runs), against 721,000 (681,000–732,000) in the neighbouring runs. Then every search by symbol reads the whole table, so it is kept.
 
-### All services, the round before
+### All services, two rounds before
 
 **Before** is commit `12ffb14`. Five runs per version, alternating. The scripts are not part of the repository.
 

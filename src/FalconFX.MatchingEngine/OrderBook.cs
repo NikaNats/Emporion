@@ -40,6 +40,11 @@ public sealed class OrderBook
     /// <summary>ID, account, price and quantity (8 bytes each) and side (1 byte).</summary>
     private const int SnapshotNodeSize = 33;
 
+    // First order of every populated level when the running or last capture began.
+    private readonly List<int> _capturedBids = [];
+    private readonly List<int> _capturedAsks = [];
+    private long _capturedLastPrice;
+
     private readonly OrderPool _pool;
     private readonly int _priceLevels;
 
@@ -181,6 +186,7 @@ public sealed class OrderBook
                 makerAccountId, incomingOrder.AccountId));
 
             incomingOrder.RemainingQuantity -= tradeQuantity;
+            _pool.Guard(headIdx);
             makerOrder.Quantity -= tradeQuantity;
 
             // If Maker Order fully filled -> Remove node from list and return index to pool
@@ -278,6 +284,7 @@ public sealed class OrderBook
         }
         else
         {
+            _pool.Guard(level.Tail);
             _pool.Get(level.Tail).Next = nodeIdx;
             node.Prev = level.Tail;
             level.Tail = nodeIdx;
@@ -295,8 +302,15 @@ public sealed class OrderBook
         var prev = node.Prev;
         var next = node.Next;
 
-        if (prev != -1) _pool.Get(prev).Next = next;
-        else level.Head = next;
+        if (prev != -1)
+        {
+            _pool.Guard(prev);
+            _pool.Get(prev).Next = next;
+        }
+        else
+        {
+            level.Head = next;
+        }
 
         if (next != -1) _pool.Get(next).Prev = prev;
         else level.Tail = prev;
@@ -360,6 +374,32 @@ public sealed class OrderBook
     }
 
     /// <summary>
+    ///     Fixes the current state as the content of the next snapshot. The orders themselves are
+    ///     copied by <see cref="ContinueCapture" />, between which the book can be used normally.
+    /// </summary>
+    internal void BeginCapture()
+    {
+        _capturedLastPrice = LastTradedPrice;
+        CaptureHeads(_bids, _bidBits, _capturedBids);
+        CaptureHeads(_asks, _askBits, _capturedAsks);
+        _completed.Capture();
+        _pool.BeginCopy();
+    }
+
+    /// <summary>Copies up to 64 orders per chunk; true when the capture is complete.</summary>
+    internal bool ContinueCapture(int maxChunks) => _pool.ContinueCopy(maxChunks);
+
+    /// <summary>
+    ///     Writes a complete capture. Only reads the copy, so another thread may do this while orders
+    ///     are matched, until the next <see cref="BeginCapture" />.
+    /// </summary>
+    internal void WriteCapture(BinaryWriter writer)
+    {
+        WriteCapturedOrders(writer);
+        _completed.WriteCaptured(writer);
+    }
+
+    /// <summary>
     ///     Writes every resting order in FIFO (head -> tail) order so price/time priority is
     ///     preserved when the snapshot is restored.
     /// </summary>
@@ -367,30 +407,42 @@ public sealed class OrderBook
     {
         ArgumentNullException.ThrowIfNull(writer);
 
-        writer.Write(LastTradedPrice);
-
-        WriteSide(_bids, _bidBits, writer);
-        WriteSide(_asks, _askBits, writer);
+        BeginCapture();
+        ContinueCapture(int.MaxValue);
+        WriteCapturedOrders(writer);
     }
 
-    private void WriteSide((int Head, int Tail)[] book, PriceLevelBitset? bits, BinaryWriter writer)
+    private void CaptureHeads((int Head, int Tail)[] book, PriceLevelBitset? bits, List<int> heads)
     {
-        // The count is patched in afterwards, so the order lists are walked only once.
-        writer.Flush();
-        var stream = writer.BaseStream;
-        var countPosition = stream.Position;
-        writer.Write(0);
+        heads.Clear();
+        // Only populated levels are visited: scanning every slot would stall the matching thread.
+        for (var level = NextLevel(book, bits, 0); level != -1; level = NextLevel(book, bits, level + 1))
+            heads.Add(book[level].Head);
+    }
+
+    private void WriteCapturedOrders(BinaryWriter writer)
+    {
+        writer.Write(_capturedLastPrice);
+        WriteSide(_capturedBids, writer);
+        WriteSide(_capturedAsks, writer);
+    }
+
+    private void WriteSide(List<int> heads, BinaryWriter writer)
+    {
+        var count = 0;
+        foreach (var head in heads)
+            for (var index = head; index != -1; index = _pool.GetCopied(index).Next)
+                count++;
+        writer.Write(count);
 
         const int nodesPerChunk = 128;
         Span<byte> chunk = stackalloc byte[SnapshotNodeSize * nodesPerChunk];
         var used = 0;
-        var count = 0;
 
-        // Only populated levels are visited: scanning every slot would stall the matching thread.
-        for (var level = NextLevel(book, bits, 0); level != -1; level = NextLevel(book, bits, level + 1))
-        for (var index = book[level].Head; index != -1;)
+        foreach (var head in heads)
+        for (var index = head; index != -1;)
         {
-            ref var node = ref _pool.Get(index);
+            ref readonly var node = ref _pool.GetCopied(index);
             var target = chunk.Slice(used, SnapshotNodeSize);
             BinaryPrimitives.WriteInt64LittleEndian(target, node.Id);
             BinaryPrimitives.WriteInt64LittleEndian(target[8..], node.AccountId);
@@ -398,7 +450,6 @@ public sealed class OrderBook
             BinaryPrimitives.WriteInt64LittleEndian(target[24..], node.Quantity);
             target[32] = node.Side;
 
-            count++;
             index = node.Next;
             used += SnapshotNodeSize;
             if (used < chunk.Length) continue;
@@ -408,12 +459,6 @@ public sealed class OrderBook
         }
 
         writer.Write(chunk[..used]);
-        writer.Flush();
-        var end = stream.Position;
-        stream.Position = countPosition;
-        writer.Write(count);
-        writer.Flush();
-        stream.Position = end;
     }
 
     private int NextLevel((int Head, int Tail)[] book, PriceLevelBitset? bits, int from)
@@ -432,7 +477,8 @@ public sealed class OrderBook
     {
         ArgumentNullException.ThrowIfNull(writer);
 
-        _completed.Write(writer);
+        _completed.Capture();
+        _completed.WriteCaptured(writer);
     }
 
     /// <summary>Call after <see cref="LoadSnapshot" />. A smaller window keeps the newest entries.</summary>

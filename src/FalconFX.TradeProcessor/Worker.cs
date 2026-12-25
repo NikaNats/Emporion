@@ -58,6 +58,8 @@ public sealed class Worker : BackgroundService
     /// <summary>The clock is only read once per this many messages.</summary>
     private const int DrainClockCheckMask = 63;
 
+    private static readonly TimeSpan IndexSummaryInterval = TimeSpan.FromSeconds(10);
+
     private static readonly TimeSpan OffsetDrainIntervalTime = TimeSpan.FromMilliseconds(100);
 
     private static readonly Meter Meter = new("FalconFX.TradeProcessor");
@@ -83,6 +85,8 @@ public sealed class Worker : BackgroundService
 
     // Newest price per symbol of the batch being published (owned by the DB writer loop).
     private readonly Dictionary<string, long> _latestPrices = [with(StringComparer.Ordinal)];
+
+    private long _storedSinceSummary;
 
     // The last stored batch held trades that were already stored, as after a crash.
     private volatile bool _replaying;
@@ -139,6 +143,8 @@ public sealed class Worker : BackgroundService
         var dbTask = Task.Run(() => DbBatchWriterLoopAsync(stoppingToken, faultCts), CancellationToken.None);
         var redisTask = Task.Run(() => RedisPublisherLoopAsync(), CancellationToken.None);
 
+        var indexTask = SummarizeTimeIndexLoopAsync(consumeToken);
+
         // Wait for either a fault in any worker OR host shutdown.
         var first = await Task.WhenAny(consumeTask, dbTask, redisTask).ConfigureAwait(false);
 
@@ -155,6 +161,7 @@ public sealed class Worker : BackgroundService
         await dbTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _redisChannel.Writer.TryComplete();
         await redisTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await indexTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
         // 3. NOW it is safe to store final offsets, commit and close the consumer.
         DrainAndStoreOffsets();
@@ -290,9 +297,54 @@ public sealed class Worker : BackgroundService
                                              -- nothing. It cannot sort: for the newest trades of all symbols, ask
                                              -- for a time range or go symbol by symbol through the index above.
                                              CREATE INDEX IF NOT EXISTS "IX_Trades_Timestamp_Brin" ON "Trades"
-                                                 USING brin ("Timestamp") WITH (pages_per_range = 32, autosummarize = on);
+                                                 USING brin ("Timestamp") WITH (pages_per_range = 32);
+                                             -- Its own summaries need autovacuum, which falls behind at high rates
+                                             -- and then logs a line for every range. See SummarizeTimeIndexLoopAsync.
+                                             ALTER INDEX "IX_Trades_Timestamp_Brin" SET (autosummarize = off);
                                              DROP INDEX IF EXISTS "IX_Trades_Timestamp";
                                              """, stoppingToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Adds new trades to the block range index on the time. Until then a search for a time range
+    ///     still finds them, but has to read all of them.
+    /// </summary>
+    private async Task SummarizeTimeIndexLoopAsync(CancellationToken ct)
+    {
+        var dataSource = _serviceProvider.GetRequiredService<NpgsqlDataSource>();
+        using var timer = new PeriodicTimer(IndexSummaryInterval);
+        while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+        {
+            if (Interlocked.Exchange(ref _storedSinceSummary, 0) == 0) continue;
+
+            try
+            {
+                await SummarizeTimeIndexAsync(dataSource, ct).ConfigureAwait(false);
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.LockNotAvailable)
+            {
+                // A vacuum is running, which does the same.
+            }
+            catch (Exception ex) when (ex is NpgsqlException or SocketException)
+            {
+                // Only searches depend on this; storing trades has its own error handling.
+                _logger.LogIndexSummaryFailed(ex.Message);
+            }
+        }
+    }
+
+    internal static async Task SummarizeTimeIndexAsync(NpgsqlDataSource dataSource, CancellationToken ct)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        // Waiting for a second would make PostgreSQL cancel a vacuum that is in the way, and on a
+        // large table no vacuum would ever finish.
+        await using var command = new NpgsqlCommand("""
+                                                    SET LOCAL lock_timeout = '200ms';
+                                                    SELECT brin_summarize_new_values('"IX_Trades_Timestamp_Brin"');
+                                                    """, conn, tx);
+        await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -604,6 +656,7 @@ public sealed class Worker : BackgroundService
                 sw.Stop();
 
                 TradesPersisted.Add(insertedCount);
+                Interlocked.Add(ref _storedSinceSummary, insertedCount);
                 _logger.LogBatchSaved(insertedCount, recordCount - insertedCount, sw.ElapsedMilliseconds);
                 return insertedCount;
             }
@@ -817,6 +870,10 @@ internal static partial class TradeProcessorLogExtensions
     [LoggerMessage(EventId = 306, Level = LogLevel.Information,
         Message = "{Topic} [{Partition}] is now processed by another instance")]
     public static partial void LogPartitionReleased(this ILogger logger, string topic, int partition);
+
+    [LoggerMessage(EventId = 308, Level = LogLevel.Warning,
+        Message = "The index on the trade time could not be updated; searches for new trades are slower: {Message}")]
+    public static partial void LogIndexSummaryFailed(this ILogger logger, string message);
 
     [LoggerMessage(EventId = 307, Level = LogLevel.Warning,
         Message = "The Kafka client's native handle was not found; trades are read through its public API, which allocates per trade.")]
