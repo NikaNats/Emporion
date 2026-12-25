@@ -36,7 +36,7 @@ public class EndToEndTradePipelineTests
         // Assert 1
         indexResponse.StatusCode.Should().Be(HttpStatusCode.OK);
         var content = await indexResponse.Content.ReadAsStringAsync(cts.Token);
-        content.Should().Contain("FALCON");
+        content.Should().Contain("<h1>FalconFX</h1>");
 
         // Act 2: Check SignalR Hub endpoint availability
         var hubNegotiateResponse =
