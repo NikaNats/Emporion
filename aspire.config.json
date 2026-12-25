@@ -1,5 +1,5 @@
 {
   "appHost": {
-    "path": "src/FalconFX.AppHost/FalconFX.AppHost.csproj"
+    "path": "src/Emporion.AppHost/Emporion.AppHost.csproj"
   }
 }

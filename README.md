@@ -1,4 +1,4 @@
-# FalconFX 🚀
+# Emporion 🚀
 
 [![.NET 11](https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![Aspire](https://img.shields.io/badge/Aspire-17.0-512BD4?logo=dotnet)](https://aspire.dev/)
@@ -16,7 +16,7 @@ Reading orders, matching them and writing the trades to Kafka allocates about 0.
 
 ## 🎯 Overview
 
-FalconFX simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the engine reads orders from Kafka, matches them and writes the trades back at **~1.0 million orders per second**; the order book takes **~35 ns per order** in a mixed-price BenchmarkDotNet run; gRPC clients that send orders in batches get **~770,000 orders per second** executed and acknowledged; TradeProcessor stores **~315,000 trades per second** in PostgreSQL; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~0.70 s (~71,000 orders per second)**. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
+Emporion simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the engine reads orders from Kafka, matches them and writes the trades back at **~1.0 million orders per second**; the order book takes **~35 ns per order** in a mixed-price BenchmarkDotNet run; gRPC clients that send orders in batches get **~770,000 orders per second** executed and acknowledged; TradeProcessor stores **~315,000 trades per second** in PostgreSQL; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~0.70 s (~71,000 orders per second)**. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
 
 The system employs zero-allocation matching algorithms, lock-free data structures, and event-driven architecture to maintain performance, durability, and observability.
 
@@ -300,10 +300,10 @@ The gain comes from one index less: the unique index on (`LogId`, `TradeId`) is 
 ## 📦 Project Structure
 
 ```
-FalconFX/
+Emporion/
 ├── src/
-│   ├── FalconFX.AppHost/           # Aspire orchestrator (ephemeral DB in BENCHMARK_MODE)
-│   ├── FalconFX.ServiceDefaults/   # Shared cross-cutting utilities
+│   ├── Emporion.AppHost/           # Aspire orchestrator (ephemeral DB in BENCHMARK_MODE)
+│   ├── Emporion.ServiceDefaults/   # Shared cross-cutting utilities
 │   │   ├── Extensions.cs           # OpenTelemetry + health endpoints
 │   │   ├── AuthExtensions.cs       # JWT config (fail-fast outside Development)
 │   │   ├── KafkaUtils.cs           # Broker readiness + topic creation/retry
@@ -316,13 +316,13 @@ FalconFX/
 │   │   ├── KafkaPartitioning.cs    # Deterministic symbol → partition key
 │   │   ├── KafkaTracing.cs         # W3C traceparent over Kafka headers
 │   │   └── SnowflakeIdGenerator.cs
-│   ├── FalconFX.Gateway/           # SignalR fan-out
+│   ├── Emporion.Gateway/           # SignalR fan-out
 │   │   ├── Workers/RedisSubscriber.cs
 │   │   ├── Hubs/MarketHub.cs
 │   │   ├── BrowserSecurity.cs      # Script policy, origin check, session cookie
 │   │   └── wwwroot/index.html      # Web terminal
-│   ├── FalconFX.MarketMaker/       # Simulated market makers and traders
-│   ├── FalconFX.MatchingEngine/    # Core matching logic
+│   ├── Emporion.MarketMaker/       # Simulated market makers and traders
+│   ├── Emporion.MatchingEngine/    # Core matching logic
 │   │   ├── EngineWorker.cs         # Dedicated-thread matching core
 │   │   ├── EngineOptions.cs        # Engine:* settings
 │   │   ├── InstrumentCatalog.cs    # Price bands, risk limits, capacity
@@ -336,17 +336,17 @@ FalconFX/
 │   │   ├── DeliveryWatermarkTracker.cs
 │   │   ├── Services/               # gRPC ingestion + pre-trade risk
 │   │   └── Models/                 # Order, OrderEnvelope, OrderNode structs
-│   ├── FalconFX.Protos/            # trading.proto, in-place decoders, trade IDs
-│   └── FalconFX.TradeProcessor/    # Kafka → PostgreSQL → Redis pipeline
+│   ├── Emporion.Protos/            # trading.proto, in-place decoders, trade IDs
+│   └── Emporion.TradeProcessor/    # Kafka → PostgreSQL → Redis pipeline
 │       ├── Worker.cs
 │       └── Data/TradeDbContext.cs
 └── tests/
-    ├── FalconFX.MatchingEngine.Tests/   # Unit + stress tests
-    ├── FalconFX.Gateway.Tests/
-    ├── FalconFX.Web.Tests/              # The page in real browsers (Playwright)
-    ├── FalconFX.TradeProcessor.Tests/
-    ├── FalconFX.IntegrationTests/       # Aspire/Testcontainers (requires Docker)
-    └── FalconFX.Benchmarks/
+    ├── Emporion.MatchingEngine.Tests/   # Unit + stress tests
+    ├── Emporion.Gateway.Tests/
+    ├── Emporion.Web.Tests/              # The page in real browsers (Playwright)
+    ├── Emporion.TradeProcessor.Tests/
+    ├── Emporion.IntegrationTests/       # Aspire/Testcontainers (requires Docker)
+    └── Emporion.Benchmarks/
 ```
 
 ### Microservices Overview
@@ -423,13 +423,13 @@ Lighthouse rates performance, accessibility, best practices and SEO with 100 eac
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/NikaNats/FalconFx.git
-   cd FalconFx
+   git clone https://github.com/NikaNats/FalconFx.git Emporion
+   cd Emporion
    ```
 
 2. **Launch the entire system**
    ```bash
-   cd src/FalconFX.AppHost
+   cd src/Emporion.AppHost
    dotnet run
    ```
 
@@ -509,7 +509,7 @@ Each instrument has its own book and risk policy (see `InstrumentCatalog`): EURU
 
 ### Snapshot Durability
 
-A snapshot is attempted every 5 seconds or 1,000,000 orders and is not written while the covered deliveries are unconfirmed or faulted. The directory is set by `Engine:SnapshotDirectory` / `FALCONFX_SNAPSHOT_DIR` (mount a persistent volume there in production) and defaults to the service binary directory. A snapshot is only usable while the Kafka log it refers to survives, so outside benchmark mode AppHost keeps Kafka and PostgreSQL on data volumes. `BENCHMARK_MODE=true` disables snapshots and uses ephemeral infrastructure so benchmark `TRUNCATE` can never touch developer data.
+A snapshot is attempted every 5 seconds or 1,000,000 orders and is not written while the covered deliveries are unconfirmed or faulted. The directory is set by `Engine:SnapshotDirectory` / `EMPORION_SNAPSHOT_DIR` (mount a persistent volume there in production) and defaults to the service binary directory. A snapshot is only usable while the Kafka log it refers to survives, so outside benchmark mode AppHost keeps Kafka and PostgreSQL on data volumes. `BENCHMARK_MODE=true` disables snapshots and uses ephemeral infrastructure so benchmark `TRUNCATE` can never touch developer data.
 
 ### Recovery
 
@@ -522,7 +522,9 @@ A snapshot is attempted every 5 seconds or 1,000,000 orders and is not written w
 
 Set the policy for one start and remove it afterwards.
 
-**Upgrading from the random order generator.** It never cancelled, so a saved book can hold hundreds of thousands of old EURUSD orders at 99 and 101, which keep the price between them. Stop the system and delete `orderbook.snapshot.bin` from the snapshot directory (by default next to the engine's binaries, such as `src/FalconFX.MatchingEngine/bin/Debug/net11.0`) once. Started with AppHost, the engine then begins with empty books.
+**Upgrading from the random order generator.** It never cancelled, so a saved book can hold hundreds of thousands of old EURUSD orders at 99 and 101, which keep the price between them. Stop the system and delete `orderbook.snapshot.bin` from the snapshot directory (by default next to the engine's binaries, such as `src/Emporion.MatchingEngine/bin/Debug/net11.0`) once. Started with AppHost, the engine then begins with empty books.
+
+**Upgrading from FalconFX.** The project had this name before. Set the `EMPORION_*` environment variables instead of `FALCONFX_*`, which are no longer read, and use the new names in dashboards that filter by service or meter. If snapshots were kept in the default directory, copy them to the new one or the engine finds none. AppHost names its data volumes after the project, so local development starts with an empty Kafka and PostgreSQL; the old volumes stay in Docker as `falconfx.apphost-*`.
 
 Rules the design depends on:
 
@@ -537,15 +539,15 @@ Rules the design depends on:
 
 | Key (or alias) | Default | Meaning |
 |---|---|---|
-| `Engine:ShardCount` (`FALCONFX_SHARD_COUNT`) | 1 | Matching threads; above 1 also needs `Engine:AllowVolatileSharding` |
+| `Engine:ShardCount` (`EMPORION_SHARD_COUNT`) | 1 | Matching threads; above 1 also needs `Engine:AllowVolatileSharding` |
 | `Engine:AllowVolatileSharding` | false | Accept sharding without snapshots |
-| `Engine:PinCore` (`FALCONFX_PIN_CORE`) | -1 | First CPU to pin to; -1 leaves scheduling to the OS |
-| `Engine:NodeId` (`FALCONFX_NODE_ID`) | 0 | Snowflake node ID for trades of in-process orders (tests, benchmarks) |
+| `Engine:PinCore` (`EMPORION_PIN_CORE`) | -1 | First CPU to pin to; -1 leaves scheduling to the OS |
+| `Engine:NodeId` (`EMPORION_NODE_ID`) | 0 | Snowflake node ID for trades of in-process orders (tests, benchmarks) |
 | `Engine:MissingSnapshot` | Stop | `Stop`, `Replay` or `StartEmpty`, see [Recovery](#recovery) |
 | `Engine:CompletedOrderWindow` | 32,768 | Finished orders remembered at least per instrument; 0 disables duplicate protection for them |
 | `Kafka:ReplicationFactor` | brokers, at most 3 | Replicas of topics the services create |
 | `Kafka:MinInSyncReplicas` | replicas − 1, at least 1 | Replicas that must confirm a write |
-| `Engine:SnapshotDirectory` (`FALCONFX_SNAPSHOT_DIR`) | binary directory | Where snapshots are kept |
+| `Engine:SnapshotDirectory` (`EMPORION_SNAPSHOT_DIR`) | binary directory | Where snapshots are kept |
 | `Engine:QueueCapacity` | 65,536 | Inbound orders per shard before back-pressure |
 | `Engine:OrderPoolSize` | 500,000 per instrument | Maximum resting orders per instrument |
 | `Engine:MaxOrdersPerSecondPerClient` | 100,000 (0 in benchmark mode) | gRPC throttle, counts orders and not messages; 0 disables |
@@ -568,35 +570,35 @@ private const int MaxBatchesInFlight = 4;   // Full batches stored at the same t
 Run the complete test suite with Microsoft Testing Platform (MTP):
 
 ```bash
-dotnet test --solution FalconFX.slnx
+dotnet test --solution Emporion.slnx
 ```
 
 Unit tests (no infrastructure required) can be run independently:
 
 ```bash
-dotnet test tests/FalconFX.MatchingEngine.Tests/FalconFX.MatchingEngine.Tests.csproj
-dotnet test tests/FalconFX.Gateway.Tests/FalconFX.Gateway.Tests.csproj
-dotnet test tests/FalconFX.TradeProcessor.Tests/FalconFX.TradeProcessor.Tests.csproj
+dotnet test tests/Emporion.MatchingEngine.Tests/Emporion.MatchingEngine.Tests.csproj
+dotnet test tests/Emporion.Gateway.Tests/Emporion.Gateway.Tests.csproj
+dotnet test tests/Emporion.TradeProcessor.Tests/Emporion.TradeProcessor.Tests.csproj
 ```
 
 The browser tests need Node.js. `page.spec.js` replaces the network; with `REDIS` set, `gateway.spec.js` also runs against the real Gateway, which has to be built first:
 
 ```bash
-dotnet build src/FalconFX.Gateway -c Release
-cd tests/FalconFX.Web.Tests
+dotnet build src/Emporion.Gateway -c Release
+cd tests/Emporion.Web.Tests
 npm ci && npx playwright install
 REDIS=localhost:6379 npm test
 ```
 
-Integration and chaos tests (`tests/FalconFX.IntegrationTests`) boot real Kafka/PostgreSQL/Redis containers through Aspire or Testcontainers and **require a healthy Docker daemon**. Without Docker they fail during `app.StartAsync()` with `Container runtime 'docker' was found but appears to be unhealthy`; this is an environment limitation, not a code failure.
+Integration and chaos tests (`tests/Emporion.IntegrationTests`) boot real Kafka/PostgreSQL/Redis containers through Aspire or Testcontainers and **require a healthy Docker daemon**. Without Docker they fail during `app.StartAsync()` with `Container runtime 'docker' was found but appears to be unhealthy`; this is an environment limitation, not a code failure.
 
 CI runs all of them on every pull request, together with a check for packages with known vulnerabilities.
 
 Some AppHost tests use the development data volumes unless `BENCHMARK_MODE=true` is set. To leave those volumes untouched, set it for the integration project, excluding `KafkaIntegrationTests` (the flag keeps MarketMaker idle), and run that class separately without it:
 
 ```bash
-P=tests/FalconFX.IntegrationTests/FalconFX.IntegrationTests.csproj
-K=FalconFX.IntegrationTests.Infrastructure.KafkaIntegrationTests
+P=tests/Emporion.IntegrationTests/Emporion.IntegrationTests.csproj
+K=Emporion.IntegrationTests.Infrastructure.KafkaIntegrationTests
 BENCHMARK_MODE=true dotnet test --project $P --filter-not-class $K
 dotnet test --project $P --filter-class $K
 ```
@@ -608,7 +610,7 @@ Notes on determinism:
 To generate xUnit v3 TRX reports, use the MTP reporter option:
 
 ```bash
-dotnet test --solution FalconFX.slnx --report-xunit-trx
+dotnet test --solution Emporion.slnx --report-xunit-trx
 ```
 
 The VSTest-only `--logger` option is not supported by the repository's MTP configuration.

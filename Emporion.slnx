@@ -1,0 +1,23 @@
+<Solution>
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Folder Name="/src/">
+    <Project Path="src/Emporion.AppHost/Emporion.AppHost.csproj" />
+    <Project Path="src/Emporion.Gateway/Emporion.Gateway.csproj" />
+    <Project Path="src/Emporion.MarketMaker/Emporion.MarketMaker.csproj" />
+    <Project Path="src/Emporion.MatchingEngine/Emporion.MatchingEngine.csproj" />
+    <Project Path="src/Emporion.Protos/Emporion.Protos.csproj" />
+    <Project Path="src/Emporion.ServiceDefaults/Emporion.ServiceDefaults.csproj" />
+    <Project Path="src/Emporion.TradeProcessor/Emporion.TradeProcessor.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Emporion.Gateway.Tests/Emporion.Gateway.Tests.csproj" />
+    <Project Path="tests/Emporion.MatchingEngine.Tests/Emporion.MatchingEngine.Tests.csproj" />
+    <Project Path="tests/Emporion.TradeProcessor.Tests/Emporion.TradeProcessor.Tests.csproj" />
+    <Project Path="tests/Emporion.IntegrationTests/Emporion.IntegrationTests.csproj" />
+    <Project Path="tests/Emporion.Benchmarks/Emporion.Benchmarks.csproj" />
+  </Folder>
+</Solution>
