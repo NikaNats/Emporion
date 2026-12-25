@@ -18,7 +18,12 @@ namespace FalconFX.MatchingEngine;
 /// </summary>
 public sealed class EngineWorker : BackgroundService
 {
-    private const int SnapshotIntervalOrders = 100_000;
+    private const int SnapshotIntervalOrders = 1_000_000;
+
+    /// <summary>A running snapshot copies this many chunks of 64 orders after each processed order.</summary>
+    private const int SnapshotChunksPerOrder = 4;
+
+    private const int SnapshotChunksWhenIdle = 64;
 
     /// <summary>While busy, the snapshot clock is only read once per this many orders.</summary>
     private const int SnapshotClockCheckMask = 255;
@@ -76,6 +81,12 @@ public sealed class EngineWorker : BackgroundService
         public long EnvelopesSinceSnapshot;
     }
 
+    /// <summary>The state a snapshot will contain, while the orders are still being copied.</summary>
+    private sealed record SnapshotCapture(
+        List<DeliveryWatermarkTracker.SnapshotBarrier> Barriers,
+        Dictionary<TopicPartition, long> Offsets,
+        List<KeyValuePair<string, OrderBook>> Books);
+
     private readonly MatchingShard[] _shards;
     private readonly EngineOptions _options;
     private readonly bool _enableSnapshot;
@@ -91,10 +102,10 @@ public sealed class EngineWorker : BackgroundService
     private readonly SnowflakeIdGenerator? _tradeIdGenerator;
     private long _nextTradeId;
 
-    // Snapshot state. The buffer is owned by the matching thread while _snapshotWrite is
-    // complete and by the writer while it is running.
+    // Snapshot state. The captured copies are owned by the matching thread while _snapshotWrite
+    // is complete and by the writer while it is running.
     private readonly SnapshotStore _snapshotStore;
-    private readonly MemoryStream _snapshotBuffer = new();
+    private SnapshotCapture? _snapshotCapture;
     private Task _snapshotWrite = Task.CompletedTask;
     private volatile bool _snapshotRetryNeeded;
     private string _snapshotSourceId = "";
@@ -455,6 +466,12 @@ public sealed class EngineWorker : BackgroundService
                 // Exit only once KafkaWorker/StopAsync completed the input and it was drained.
                 if (queue.IsDrained) break;
 
+                if (_snapshotCapture is not null)
+                {
+                    ContinueSnapshot(SnapshotChunksWhenIdle);
+                    continue;
+                }
+
                 if (spinner.Count < 64)
                 {
                     spinner.SpinOnce(-1);
@@ -530,8 +547,11 @@ public sealed class EngineWorker : BackgroundService
             // A faulted core may have left a book half-updated: never persist it.
             if (!faulted && _sourceVerified && _enableSnapshot)
             {
+                // The state only gets newer from here, so a capture in progress is given up.
+                _snapshotCapture = null;
                 _snapshotWrite.GetAwaiter().GetResult();
                 BeginSnapshot(shard);
+                ContinueSnapshot(int.MaxValue);
                 _snapshotWrite.GetAwaiter().GetResult();
             }
         }
@@ -570,6 +590,8 @@ public sealed class EngineWorker : BackgroundService
 
         // Skipped (unparsable or invalid) orders only advance the watermark.
         ticket.Seal(shard.CurrentFills);
+
+        if (_snapshotCapture is not null) ContinueSnapshot(SnapshotChunksPerOrder);
 
         // Cancels and skips count too: they change the book or the replay position.
         if ((++shard.EnvelopesSinceSnapshot & SnapshotClockCheckMask) == 0 ||
@@ -696,7 +718,7 @@ public sealed class EngineWorker : BackgroundService
 
     private void SnapshotIfDue(MatchingShard shard)
     {
-        if (!_enableSnapshot || !_snapshotWrite.IsCompleted) return;
+        if (!_enableSnapshot || _snapshotCapture is not null || !_snapshotWrite.IsCompleted) return;
         if (shard.EnvelopesSinceSnapshot == 0 && !_snapshotRetryNeeded) return;
 
         if (shard.EnvelopesSinceSnapshot >= SnapshotIntervalOrders ||
@@ -705,8 +727,10 @@ public sealed class EngineWorker : BackgroundService
     }
 
     /// <summary>
-    ///     Copies the book state on the matching thread, then waits for delivery confirmations and
-    ///     writes the file on a pool thread, so matching never blocks on Kafka or the disk.
+    ///     Fixes the state to save. <see cref="ContinueSnapshot" /> then copies the resting orders a
+    ///     few at a time between incoming ones, so the pause does not grow with the book. Finally a
+    ///     pool thread waits for delivery confirmations and writes the file, so matching never
+    ///     blocks on Kafka or the disk.
     /// </summary>
     private void BeginSnapshot(MatchingShard shard)
     {
@@ -732,8 +756,8 @@ public sealed class EngineWorker : BackgroundService
             foreach (var (symbol, instrument) in shard.Instruments)
                 books.Add(new(symbol, instrument.Book));
 
-            SnapshotStore.Serialize(_snapshotBuffer, _snapshotSourceId, offsets, books);
-            _snapshotWrite = Task.Run(() => PersistSnapshotAsync(barriers, offsets));
+            foreach (var (_, book) in books) book.BeginCapture();
+            _snapshotCapture = new SnapshotCapture(barriers, offsets, books);
         }
         catch (Exception ex)
         {
@@ -742,14 +766,24 @@ public sealed class EngineWorker : BackgroundService
         }
     }
 
-    private async Task PersistSnapshotAsync(
-        List<DeliveryWatermarkTracker.SnapshotBarrier> barriers,
-        Dictionary<TopicPartition, long> offsets)
+    private void ContinueSnapshot(int maxChunks)
+    {
+        if (_snapshotCapture is not { } capture) return;
+
+        foreach (var (_, book) in capture.Books)
+            if (!book.ContinueCapture(maxChunks))
+                return;
+
+        _snapshotCapture = null;
+        _snapshotWrite = Task.Run(() => PersistSnapshotAsync(capture));
+    }
+
+    private async Task PersistSnapshotAsync(SnapshotCapture capture)
     {
         try
         {
             var waited = Stopwatch.StartNew();
-            foreach (var barrier in barriers)
+            foreach (var barrier in capture.Barriers)
             {
                 // The snapshot may only replace its predecessor once every trade it implies is
                 // on the broker; otherwise a crash would restore a book whose trades were lost.
@@ -768,8 +802,8 @@ public sealed class EngineWorker : BackgroundService
                 }
             }
 
-            _snapshotStore.Persist(_snapshotBuffer);
-            _watermarkTracker.RecordSnapshotOffsets(offsets);
+            _snapshotStore.Persist(_snapshotSourceId, capture.Offsets, capture.Books);
+            _watermarkTracker.RecordSnapshotOffsets(capture.Offsets);
         }
         catch (Exception ex)
         {

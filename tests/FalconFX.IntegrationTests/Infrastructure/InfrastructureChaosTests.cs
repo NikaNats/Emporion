@@ -412,7 +412,51 @@ public class InfrastructureChaosTests : IAsyncLifetime
                                                                  WHERE i.indrelid = '"Trades"'::regclass AND a.attname = 'Timestamp'
                                                                  """);
             Assert.Equal("IX_Trades_Timestamp_Brin brin", await timeIndex.ExecuteScalarAsync(cancellationToken));
+
+            // PostgreSQL's own summaries fall behind under load and flood its log.
+            await using var ownSummaries = dataSource.CreateCommand(
+                """SELECT 'autosummarize=off' = ANY(reloptions) FROM pg_class WHERE relname = 'IX_Trades_Timestamp_Brin'""");
+            Assert.Equal(true, await ownSummaries.ExecuteScalarAsync(cancellationToken));
         }
+    }
+
+    [Fact]
+    public async Task TimeIndex_ShouldBeUpdatedUnlessAVacuumIsRunning()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var services = CreateStorageServices();
+        var dataSource = services.GetRequiredService<NpgsqlDataSource>();
+        var (worker, _, subscribed) = CreateWorker(services);
+        await worker.StartAsync(cancellationToken);
+        await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+        await worker.StopAsync(cancellationToken);
+
+        // Far more than the 32 pages that one entry of the index covers.
+        await using (var fill = dataSource.CreateCommand("""
+                                                         INSERT INTO "Trades" ("TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp")
+                                                         SELECT i, 1, 2, 100, 10, 'EURUSD', i FROM generate_series(1, 20000) i
+                                                         """))
+        {
+            await fill.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
+        await using (var vacuum = await conn.BeginTransactionAsync(cancellationToken))
+        {
+            await using var takeVacuumLock = new NpgsqlCommand(
+                """LOCK TABLE "Trades" IN SHARE UPDATE EXCLUSIVE MODE""", conn, vacuum);
+            await takeVacuumLock.ExecuteNonQueryAsync(cancellationToken);
+
+            var blocked = await Assert.ThrowsAsync<PostgresException>(
+                () => Worker.SummarizeTimeIndexAsync(dataSource, cancellationToken));
+            Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked.SqlState);
+        }
+
+        await Worker.SummarizeTimeIndexAsync(dataSource, cancellationToken);
+
+        await using var remaining = dataSource.CreateCommand(
+            """SELECT brin_summarize_new_values('"IX_Trades_Timestamp_Brin"')""");
+        Assert.Equal(0, await remaining.ExecuteScalarAsync(cancellationToken));
     }
 
     private static TradeBatchRow Trade(long id) =>

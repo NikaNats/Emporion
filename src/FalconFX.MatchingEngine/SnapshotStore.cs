@@ -18,6 +18,7 @@ internal sealed class SnapshotStore(string directory) : IDisposable
     private const int Version = 3;
     private const int VersionWithoutCompletedOrders = 2;
     private const int HashLength = 32;
+    private const int WriteBufferSize = 256 * 1024;
 
     public string Path { get; } = System.IO.Path.Combine(directory, FileName);
 
@@ -44,18 +45,50 @@ internal sealed class SnapshotStore(string directory) : IDisposable
     public void Dispose() => _lock?.Dispose();
 
     /// <summary>
-    ///     Serializes the books into <paramref name="buffer" /> (reused between snapshots). This is
-    ///     the only part that has to run on the matching thread.
+    ///     Writes the captured books, hashes, fsyncs and atomically renames. Only reads the captures,
+    ///     so it runs while the matching thread continues.
     /// </summary>
-    public static void Serialize(
-        MemoryStream buffer,
+    public void Persist(
         string sourceId,
         IReadOnlyDictionary<TopicPartition, long> offsets,
         IReadOnlyCollection<KeyValuePair<string, OrderBook>> books)
     {
-        buffer.SetLength(0);
+        var temporary = Path + ".tmp";
+        try
+        {
+            using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 0))
+            using (var hash = SHA256.Create())
+            {
+                using (var hashing = new CryptoStream(file, hash, CryptoStreamMode.Write, leaveOpen: true))
+                using (var buffered = new BufferedStream(hashing, WriteBufferSize))
+                using (var writer = new BinaryWriter(buffered, Encoding.UTF8))
+                    Write(writer, sourceId, offsets, books);
 
-        using var writer = new BinaryWriter(buffer, Encoding.UTF8, leaveOpen: true);
+                file.Write(hash.Hash!);
+                file.Flush(flushToDisk: true);
+            }
+
+            File.Move(temporary, Path, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup
+            }
+        }
+    }
+
+    private static void Write(
+        BinaryWriter writer,
+        string sourceId,
+        IReadOnlyDictionary<TopicPartition, long> offsets,
+        IReadOnlyCollection<KeyValuePair<string, OrderBook>> books)
+    {
         writer.Write(Magic);
         writer.Write(Version);
         writer.Write(sourceId);
@@ -72,40 +105,7 @@ internal sealed class SnapshotStore(string directory) : IDisposable
         foreach (var (symbol, book) in books)
         {
             writer.Write(symbol);
-            book.WriteSnapshot(writer);
-            book.WriteCompletedOrders(writer);
-        }
-    }
-
-    /// <summary>Hashes, writes, fsyncs and atomically renames. Safe to run off the matching thread.</summary>
-    public void Persist(MemoryStream buffer)
-    {
-        var payload = buffer.GetBuffer().AsSpan(0, (int)buffer.Length);
-        Span<byte> hash = stackalloc byte[HashLength];
-        SHA256.HashData(payload, hash);
-
-        var temporary = Path + ".tmp";
-        try
-        {
-            using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                file.Write(payload);
-                file.Write(hash);
-                file.Flush(flushToDisk: true);
-            }
-
-            File.Move(temporary, Path, overwrite: true);
-        }
-        finally
-        {
-            try
-            {
-                if (File.Exists(temporary)) File.Delete(temporary);
-            }
-            catch (IOException)
-            {
-                // Best-effort cleanup
-            }
+            book.WriteCapture(writer);
         }
     }
 

@@ -44,6 +44,8 @@ internal sealed class CompletedOrders
     private readonly uint _positionMask;
     private Generation _current;
     private Generation _previous;
+    private OrderKey[] _captured = [];
+    private int _capturedCount;
 
     public CompletedOrders(int window)
     {
@@ -106,12 +108,20 @@ internal sealed class CompletedOrders
         return _current;
     }
 
-    /// <summary>Writes the known orders, oldest first.</summary>
-    public void Write(BinaryWriter writer)
+    /// <summary>Copies the known orders, oldest first, for <see cref="WriteCaptured" />.</summary>
+    public void Capture()
     {
-        writer.Write(_previous.Count + _current.Count);
-        writer.Write(MemoryMarshal.AsBytes(_previous.Orders.AsSpan(0, _previous.Count)));
-        writer.Write(MemoryMarshal.AsBytes(_current.Orders.AsSpan(0, _current.Count)));
+        _capturedCount = _previous.Count + _current.Count;
+        if (_captured.Length < _capturedCount) _captured = new OrderKey[2 * _window];
+        _previous.Orders.AsSpan(0, _previous.Count).CopyTo(_captured);
+        _current.Orders.AsSpan(0, _current.Count).CopyTo(_captured.AsSpan(_previous.Count));
+    }
+
+    /// <summary>Writes the last capture. Safe on another thread until the next one.</summary>
+    public void WriteCaptured(BinaryWriter writer)
+    {
+        writer.Write(_capturedCount);
+        writer.Write(MemoryMarshal.AsBytes(_captured.AsSpan(0, _capturedCount)));
     }
 
     public void Clear()
