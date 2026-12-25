@@ -1,319 +1,883 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>FalconFX | Order book</title>
-    <!-- We load the local script we downloaded earlier -->
-    <script src="/lib/microsoft-signalr/signalr.min.js"></script>
-    <style>
-        :root {
-            --bg: #0b0c10;
-            --panel: #1f2833;
-            --line: #33404f;
-            --text: #d5d9de;
-            --muted: #93a0ae;
-            --buy: #66fcf1;
-            --sell: #ff6b81;
-        }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="description" content="Live order book, last price and spread of every instrument on FalconFX.">
+<title>FalconFX order book</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23ff9a6b' d='M2 2h12v3H2z'/%3E%3Cpath fill='%2374b8ff' d='M2 7h8v3H2zM2 12h5v2H2z'/%3E%3C/svg%3E">
+<script defer src="/lib/microsoft-signalr/signalr.min.js?v=11.0.0"></script>
+<!-- The Gateway allows this style and the script below by their hashes (BrowserSecurity.cs).
+     That is why there are no style="" and onclick="" attributes: the browser would ignore them. -->
+<style>
+/* Blue buys and orange sells: people with red-green colour blindness can tell them apart. */
+:root {
+    color-scheme: dark light;
+    --ground: light-dark(#eef2f2, #10181b);
+    --surface: light-dark(#ffffff, #172226);
+    --line: light-dark(#cfd9d9, #2b3a3f);
+    --text: light-dark(#13211f, #e8eeec);
+    --muted: light-dark(#52625f, #9db0ad);
+    --bid: light-dark(#0a58a8, #74b8ff);
+    --ask: light-dark(#a63f08, #ff9a6b);
+    --bid-depth: light-dark(#d3e5f8, #1d3a52);
+    --ask-depth: light-dark(#fbdfd0, #4a2d20);
+    --warn: light-dark(#7a5200, #f2c14e);
+    --small: .8125rem;
+    --row: 1.625rem;
+}
 
-        * { box-sizing: border-box; }
+* { box-sizing: border-box; margin: 0; }
 
-        body {
-            background: var(--bg);
-            color: var(--text);
-            font-family: 'Segoe UI', system-ui, sans-serif;
-            font-variant-numeric: tabular-nums;
-            margin: 0;
-            padding: 24px 12px;
-        }
+body {
+    background: var(--ground);
+    color: var(--text);
+    display: grid;
+    font: 400 .9375rem/1.4 system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr auto;
+    margin-inline: auto;
+    max-inline-size: 90rem;
+    min-block-size: 100dvh;
+}
 
-        .terminal {
-            background: var(--panel);
-            border-radius: 10px;
-            margin: 0 auto;
-            max-width: 560px;
-            padding: 24px;
-        }
+[hidden] { display: none !important; } /* wins over every display below */
 
-        .header, .quote, .chart-caption { display: flex; justify-content: space-between; }
+header, .session, footer, .chart figcaption, .row { align-items: center; display: flex; gap: 8px 16px; }
+footer, .row { justify-content: space-between; }
+header, footer { flex-wrap: wrap; min-block-size: 3rem; padding: 7px 16px; }
+header { align-content: center; align-items: baseline; }
+.session { margin-inline-start: auto; }
+h1 { font-size: 1.0625rem; letter-spacing: -.01em; }
+h2 { font-size: .9375rem; font-weight: 600; }
 
-        .header { align-items: center; margin-bottom: 16px; }
+button, input { border: 1px solid var(--muted); border-radius: 4px; color: inherit; font: inherit; min-block-size: 2rem; padding: 4px 12px; }
+button { background: none; cursor: pointer; }
+input { background: var(--ground); inline-size: 100%; }
+:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
 
-        .status { color: var(--muted); font-size: 13px; }
+#status::before { background: var(--warn); block-size: 8px; content: ""; display: inline-block; inline-size: 8px; margin-inline-end: 8px; }
+#status.live::before { background: var(--bid); border-radius: 50%; }
 
-        .live-indicator {
-            background: #596675;
-            border-radius: 50%;
-            display: inline-block;
-            height: 9px;
-            margin-right: 6px;
-            width: 9px;
-        }
+.tabs { border-block: 1px solid var(--line); display: flex; min-block-size: 3.75rem; overflow-x: auto; }
+.tabs:empty { visibility: hidden; }
+.tabs button {
+    border: 0;
+    border-block-end: 3px solid transparent;
+    border-inline-end: 1px solid var(--line);
+    border-radius: 0;
+    color: var(--muted);
+    display: grid;
+    flex: none;
+    min-inline-size: 8.5rem;
+    padding: 8px 16px 5px;
+    text-align: start;
+}
+.tabs button[aria-selected=true] { background: var(--surface); border-block-end-color: var(--text); color: var(--text); }
+.tabs b { font-weight: 600; }
 
-        .live-indicator.active { background: var(--buy); }
+main { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+@media (max-width: 54rem) { main { min-block-size: 100dvh; } } /* the footer does not move when prices arrive */
+.empty { align-self: center; justify-self: center; max-inline-size: 26rem; padding: 32px 16px; text-align: center; }
+.empty p { color: var(--muted); margin-block-start: 4px; }
 
-        .tabs { border-bottom: 1px solid var(--line); display: flex; gap: 4px; }
+.market { background: var(--surface); container-type: inline-size; min-inline-size: 0; }
+.layout { display: grid; min-block-size: 100%; }
+.price, .book { padding: 16px; }
+.price { display: flex; flex-direction: column; gap: 16px; min-inline-size: 0; }
 
-        .tabs button {
-            background: none;
-            border: 0;
-            border-bottom: 2px solid transparent;
-            color: var(--muted);
-            cursor: pointer;
-            font: inherit;
-            padding: 8px 14px;
-        }
+/* As on a dealing screen, the last two digits are the largest: they are the ones that move. */
+.quote { display: inline-block; font-weight: 600; white-space: nowrap; }
+.quote span { font-size: .62em; }
+.last .quote { font-size: clamp(3rem, 14cqi, 5.5rem); letter-spacing: -.03em; line-height: 1.15; }
+.last p { color: var(--muted); min-block-size: 1.4em; }
+.last div { align-items: center; display: flex; }
+#arrow { flex: none; font-size: 1.5rem; inline-size: 2rem; line-height: 1; }
+.up { color: var(--bid); }
+.down { color: var(--ask); }
 
-        .tabs button[aria-selected="true"] { border-color: var(--buy); color: var(--text); }
+.best { display: grid; gap: 4px 16px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.best dt { color: var(--muted); font-size: var(--small); }
+.best dd { font-size: 1.5rem; line-height: 1.2; margin: 0; white-space: nowrap; }
+.best #spread { font-size: 1.125rem; line-height: 1.6; }
+#bid { color: var(--bid); }
+#ask { color: var(--ask); }
 
-        .last { font-size: 2.6rem; font-weight: 700; margin: 16px 0 4px; }
+.chart { display: flex; flex: 1; flex-direction: column; min-block-size: 11rem; }
+.chart div { contain: strict; flex: 1; position: relative; }
+.chart svg { block-size: 100%; inline-size: 100%; inset: 0; position: absolute; }
+.chart path { fill: none; stroke: var(--text); stroke-linejoin: round; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.chart figcaption { border-block-start: 1px solid var(--line); color: var(--muted); flex-wrap: wrap; font-size: var(--small); min-block-size: 2rem; padding-block-start: 4px; }
 
-        .up { color: var(--buy); }
+.book { border-block-start: 1px solid var(--line); isolation: isolate; }
+.row { min-block-size: 1.75rem; }
+#notice { color: var(--warn); font-size: var(--small); }
+.scale { container-type: inline-size; }
+table { border-collapse: collapse; inline-size: 100%; table-layout: fixed; }
+th { color: var(--muted); font-size: var(--small); font-weight: 400; }
+th, td { block-size: var(--row); padding: 0 8px; text-align: end; }
+th:first-child, td:first-child { text-align: start; }
+.levels td:first-child { position: relative; }
+/* The bar starts in the first cell and is as wide as the table. Only its transform changes. */
+.levels td:first-child::before {
+    background: var(--depth);
+    content: "";
+    inline-size: 100cqi;
+    inset-block: 0 1px;
+    inset-inline-start: 0;
+    position: absolute;
+    transform: scaleX(var(--share, 0));
+    transform-origin: right;
+    z-index: -1;
+}
+:dir(rtl) td:first-child::before { transform-origin: left; }
+#asks { --depth: var(--ask-depth); color: var(--ask); }
+#bids { --depth: var(--bid-depth); color: var(--bid); }
+.levels td + td { color: var(--text); }
+#middle td { border-block: 1px solid var(--line); block-size: 2.25rem; }
 
-        .down { color: var(--sell); }
+/* Old prices lose their colours, not their contrast. */
+.stale { --ask: var(--muted); --ask-depth: var(--ground); --bid: var(--muted); --bid-depth: var(--ground); --text: var(--muted); color: var(--muted); }
 
-        .quote { color: var(--muted); font-size: 14px; margin-bottom: 12px; }
+footer { border-block-start: 1px solid var(--line); color: var(--muted); font-size: var(--small); }
+summary { cursor: pointer; padding-block: 4px; }
+details[open] { flex-basis: 100%; }
+details dl { display: grid; gap: 4px 24px; grid-template-columns: repeat(auto-fill, minmax(20rem, 1fr)); padding-block: 8px; }
+details dl div { display: flex; justify-content: space-between; }
+details dd { color: var(--text); margin: 0; }
 
-        .quote b { color: var(--text); font-weight: 600; }
+dialog { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; color: var(--text); inline-size: min(26rem, 100% - 32px); margin: auto; padding: 24px; }
+dialog::backdrop { background: rgb(0 0 0 / .6); }
+form { display: grid; gap: 12px; }
+#sign-in-error { color: var(--ask); min-block-size: 1.4em; }
 
-        svg { display: block; height: 70px; width: 100%; }
-
-        polyline { fill: none; stroke: var(--text); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
-
-        .chart-caption { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
-
-        table { border-collapse: collapse; font-size: 14px; table-layout: fixed; width: 100%; }
-
-        th { color: var(--muted); font-size: 12px; font-weight: 400; padding: 4px 8px; }
-
-        th, td { text-align: right; }
-
-        th:first-child, td:first-child { text-align: left; }
-
-        td { height: 24px; padding: 0 8px; }
-
-        .asks td:first-child { color: var(--sell); }
-
-        .bids td:first-child { color: var(--buy); }
-
-        .spread td {
-            border-bottom: 1px solid var(--line);
-            border-top: 1px solid var(--line);
-            color: var(--muted);
-            font-size: 13px;
-            height: 30px;
-        }
-    </style>
+@container (min-width: 52rem) {
+    .layout { grid-template-columns: minmax(0, 1fr) minmax(24rem, 34rem); }
+    .book { border-block-start: 0; border-inline-start: 1px solid var(--line); }
+    .price { padding: 24px; }
+    .last .quote { font-size: 5.5rem; }
+}
+</style>
 </head>
 <body>
-
-<main class="terminal">
-    <div class="header">
-        <strong>FALCON<span class="up">FX</span></strong>
-        <div class="status" role="status">
-            <span id="indicator" class="live-indicator"></span><span id="connectionStatus">Disconnected</span>
-        </div>
+<header>
+    <h1>FalconFX</h1>
+    <span id="status" role="status">Connecting</span>
+    <div class="session">
+        <button type="button" id="sign-in-open" hidden>Sign in</button>
+        <button type="button" id="sign-out" hidden>Sign out</button>
     </div>
+</header>
 
-    <div class="tabs" id="tabs" role="tablist"></div>
+<main>
+<div class="tabs" id="tabs" role="tablist" aria-label="Instruments"></div>
+<div class="empty" id="empty">
+    <h2 id="empty-title">Waiting for order books</h2>
+    <p id="empty-text">They appear as soon as the matching engine publishes them.</p>
+    <noscript><p>This page needs JavaScript to receive prices.</p></noscript>
+</div>
 
-    <div class="last" id="last">–</div>
-    <div class="quote">
-        <span>Bid <b id="bid">–</b></span>
-        <span>Ask <b id="ask">–</b></span>
-        <span>Spread <b id="spread">–</b></span>
+<div class="market" id="market" role="tabpanel" tabindex="0" hidden>
+    <div class="layout" id="layout">
+        <section class="price" aria-label="Price">
+            <div class="last">
+                <p>Last trade</p>
+                <div><span id="arrow"></span><span class="quote" id="last">–</span></div>
+                <p id="change"></p>
+            </div>
+            <dl class="best">
+                <div><dt>Best bid</dt><dd class="quote" id="bid">–</dd></div>
+                <div><dt>Best ask</dt><dd class="quote" id="ask">–</dd></div>
+                <div><dt>Spread</dt><dd id="spread">–</dd></div>
+            </dl>
+            <figure class="chart">
+                <div><svg viewBox="0 0 6000 1000" preserveAspectRatio="none" role="img" aria-labelledby="chart-title chart-range"><path id="line"/></svg></div>
+                <figcaption><span id="chart-title">Mid price, last 60 seconds</span><span id="chart-range"></span></figcaption>
+            </figure>
+        </section>
+        <section class="book" aria-labelledby="book-title">
+            <div class="row"><h2 id="book-title">Order book</h2><span id="notice"></span></div>
+            <div class="scale">
+                <table aria-labelledby="book-title">
+                    <thead><tr><th scope="col" id="price-title">Price</th><th scope="col">Quantity</th><th scope="col">Total</th></tr></thead>
+                    <tbody class="levels" id="asks" aria-label="Asks"><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td></tbody>
+                    <tbody id="middle"><tr><td id="mid"></td><td colspan="2" id="mid-note"></td></tr></tbody>
+                    <tbody class="levels" id="bids" aria-label="Bids"><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td><tr><td><td><td></tbody>
+                </table>
+            </div>
+        </section>
     </div>
-
-    <svg id="chart" viewBox="0 0 300 70" preserveAspectRatio="none" role="img" aria-label="Middle price, last minute">
-        <polyline id="chartLine" points=""></polyline>
-    </svg>
-    <div class="chart-caption"><span>Middle price, last minute</span><span id="range"></span></div>
-
-    <table>
-        <thead><tr><th>Price</th><th>Quantity</th><th>Total</th></tr></thead>
-        <tbody class="asks" id="asks"></tbody>
-        <tbody class="spread"><tr><td colspan="3" id="middle">Waiting for the order book</td></tr></tbody>
-        <tbody class="bids" id="bids"></tbody>
-    </table>
+</div>
 </main>
 
-<script>
-    // Raw prices are integer ticks per instrument (see InstrumentCatalog in the engine).
-    const INSTRUMENTS = {
-        "EURUSD": { toPrice: raw => 1.1 + (raw - 100) * 0.0001, decimals: 4 }, // 100 = 1.1000
-        "USDJPY": { toPrice: raw => raw / 100, decimals: 2 },
-        "BTCUSD": { toPrice: raw => raw, decimals: 0 }
-    };
-    const UNKNOWN_INSTRUMENT = { toPrice: raw => raw, decimals: 1 };
-    const LEVELS = 10;
-    const CHART_MS = 60_000;
-    const STALE_MS = 3_000; // the engine repeats every book at least once a second
+<footer>
+    <span id="latency">Latency –</span>
+    <details id="diagnostics"><summary>Diagnostics</summary><dl id="metrics"></dl></details>
+</footer>
 
-    // Set localStorage "falconfx_token" when the Gateway requires authentication. The token is
-    // deliberately not read from the page URL, which ends up in history and server logs.
-    const token = localStorage.getItem("falconfx_token");
+<dialog id="sign-in" aria-labelledby="sign-in-title">
+    <form method="dialog" id="sign-in-form">
+        <h2 id="sign-in-title">Sign in to see prices</h2>
+        <label for="token">Access token</label>
+        <input id="token" type="password" autocomplete="off" required aria-describedby="sign-in-error">
+        <p id="sign-in-error" role="alert"></p>
+        <button>Sign in</button>
+    </form>
+</dialog>
 
-    const connection = new signalR.HubConnectionBuilder()
-        .withUrl("/markethub", token ? { accessTokenFactory: () => token } : {})
-        .withAutomaticReconnect()
-        .build();
+<script type="module">
+// Data flow: SignalR message -> validate -> accept by sequence -> replace the market's book -> mark
+// it dirty. Drawing is separate: at most once per screen refresh, and only what has changed.
 
-    const el = id => document.getElementById(id);
-    const markets = new Map(); // symbol -> { book, last, direction, history }
-    let selected = null;
+const LEVELS = 10;
+const CHART_MS = 60_000;
+const CHART_SLOT_MS = 100;        // the engine publishes ten times a second
+const CHART_DRAW_MS = 250;        // moves the line by about two pixels
+const CHART_GAP_MS = 2_500;       // without a mid price for this long, the line is interrupted
+const STALE_MS = 3_000;           // the engine repeats every book at least once a second
+const MAX_MARKETS = 32;
+const RETRY_MAX_MS = 30_000;
+const SILENCE_MS = 15_000;        // the Gateway sends a sign of life every 5 seconds
+const BACKGROUND_MS = 5 * 60_000; // a hidden page disconnects after this time
+const RENEW_MS = 2 * 60_000;      // offer a new sign-in this long before the session ends
+const SESSION_KEY = "falconfx_session_ends"; // only the time; scripts cannot read the session itself
 
-    function format(symbol, raw, extraDecimals = 0) {
-        const instrument = Object.hasOwn(INSTRUMENTS, symbol) ? INSTRUMENTS[symbol] : UNKNOWN_INSTRUMENT;
-        return instrument.toPrice(raw).toFixed(instrument.decimals + extraDecimals);
+// ---------------------------------------------------------------- Numbers
+
+// Prices stay integers until they become text, so nothing is ever rounded.
+const integer = new Intl.NumberFormat("en-US");
+const percent = new Intl.NumberFormat("en-US", { style: "percent", minimumFractionDigits: 3, maximumFractionDigits: 3, signDisplay: "exceptZero" });
+const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+
+/** Puts the decimal point into an integer: (12345, 2) is 123.45. */
+function scaled(value, decimals) {
+    const digits = String(Math.abs(value)).padStart(decimals + 1, "0");
+    const cut = digits.length - decimals;
+    return (value < 0 ? "−" : "") + integer.format(Number(digits.slice(0, cut))) + (decimals ? "." + digits.slice(cut) : "");
+}
+
+const priceText = (ticks, format) => scaled(ticks + format.offset, format.decimals);
+
+/** Mid prices are kept doubled (bid + ask), which is exact also for odd spreads. */
+const midText = (doubled, format) => scaled((doubled + 2 * format.offset) * 5, format.decimals + 1);
+
+/** Fixed number of samples; percentiles are only computed while somebody looks at them. */
+class Samples {
+    #values = new Float64Array(512);
+    #sorted = new Float64Array(512);
+    #count = 0;
+    add(value) { this.#values[this.#count++ % this.#values.length] = value; }
+    percentiles(...shares) {
+        const size = Math.min(this.#count, this.#values.length);
+        if (!size) return null;
+        this.#sorted.set(this.#values);
+        const sorted = this.#sorted.subarray(0, size).sort();
+        return shares.map(share => sorted[Math.min(size - 1, Math.floor(share * size))]);
+    }
+}
+
+/** Mid prices of the last minute in a ring buffer: one per time slot, so any message rate fits. */
+class History {
+    static #capacity = CHART_MS / CHART_SLOT_MS + 1;
+    #times = new Float64Array(History.#capacity);
+    #mids = new Float64Array(History.#capacity);
+    #next = 0;
+    size = 0;
+
+    add(time, mid) {
+        const last = this.#index(this.size - 1);
+        const isSameSlot = this.size && Math.floor(time / CHART_SLOT_MS) <= Math.floor(this.#times[last] / CHART_SLOT_MS);
+        const at = isSameSlot ? last : this.#next;
+        this.#times[at] = time;
+        this.#mids[at] = mid;
+        if (isSameSlot) return;
+        this.#next = (this.#next + 1) % History.#capacity;
+        if (this.size < History.#capacity) this.size++;
+        while (this.time(0) < time - CHART_MS) this.size--;
     }
 
-    function marketOf(symbol) {
-        let market = markets.get(symbol);
-        if (market) return market;
+    clear() { this.size = 0; }
+    time(i) { return this.#times[this.#index(i)]; }
+    mid(i) { return this.#mids[this.#index(i)]; }
+    #index(i) { return (this.#next - this.size + i + 2 * History.#capacity) % History.#capacity; }
+}
 
-        market = { book: null, last: null, direction: "", history: [] };
-        markets.set(symbol, market);
+// ---------------------------------------------------------------- Incoming data
 
-        const tab = document.createElement("button");
-        tab.type = "button";
-        tab.role = "tab";
-        tab.textContent = symbol;
-        tab.addEventListener("click", () => select(symbol));
-        const next = [...el("tabs").children].find(other => other.textContent > symbol);
-        el("tabs").insertBefore(tab, next ?? null);
-        select(selected ?? symbol);
-        return market;
+const isCount = value => Number.isSafeInteger(value) && value > 0;
+
+function isValidFormat(format) {
+    return format !== null && typeof format === "object" && Number.isSafeInteger(format.offset) &&
+        Number.isInteger(format.decimals) && format.decimals >= 0 && format.decimals <= 8 &&
+        Number.isSafeInteger(format.minPrice) && Number.isSafeInteger(format.maxPrice) && format.minPrice <= format.maxPrice;
+}
+
+/** Whole ticks in the instrument's range, best price first, no price twice, no empty level. */
+function isValidSide(levels, format, direction) {
+    if (!Array.isArray(levels) || levels.length > 100) return false;
+    for (let i = 0; i < levels.length; i++) {
+        const level = levels[i];
+        if (!level || !isCount(level.quantity) || !Number.isSafeInteger(level.price) ||
+            level.price < format.minPrice || level.price > format.maxPrice ||
+            (i > 0 && (level.price - levels[i - 1].price) * direction <= 0)) return false;
+    }
+    return true;
+}
+
+function isValidBook(book) {
+    return book !== null && typeof book === "object" &&
+        typeof book.symbol === "string" && /^[\w.\/-]{1,32}$/.test(book.symbol) &&
+        isCount(book.epoch) && isCount(book.sequence) && isCount(book.timestamp) && isValidFormat(book.priceFormat) &&
+        (book.lastPrice === -1 || (Number.isSafeInteger(book.lastPrice) &&
+            book.lastPrice >= book.priceFormat.minPrice && book.lastPrice <= book.priceFormat.maxPrice)) &&
+        isValidSide(book.bids, book.priceFormat, -1) && isValidSide(book.asks, book.priceFormat, 1);
+}
+
+const isCrossed = book => book.bids.length > 0 && book.asks.length > 0 && book.bids[0].price >= book.asks[0].price;
+
+const stats = {
+    messages: 0, rejected: 0, outdated: 0, skipped: 0, crossed: 0, coalesced: 0, frames: 0, longFrames: 0, reconnects: 0,
+    processing: new Samples(), rendering: new Samples(), latency: new Samples()
+};
+const markets = new Map(); // symbol -> market
+let selected = null;
+
+/**
+ * Every message is a complete book, so a missed one needs no repair: the next, at most a second
+ * later, brings everything. A message that is older than the shown book must not replace it. That
+ * happens when the stored book for a new connection crosses a live one.
+ */
+function accept(market, book) {
+    const shown = market.book;
+    if (shown === null) return true;
+    if (book.epoch === shown.epoch) {
+        if (book.sequence <= shown.sequence) return false;
+        stats.skipped += book.sequence - shown.sequence - 1;
+        return true;
+    }
+    // The engine has restarted. An older epoch is only plausible if its clock was set back.
+    if (book.epoch < shown.epoch && isFresh(market)) return false;
+    market.history.clear();
+    return true;
+}
+
+function receive(book) {
+    const start = performance.now();
+    stats.messages++;
+    if (!isValidBook(book)) {
+        if (stats.rejected++ === 0) console.error("Rejected an invalid order book", book);
+        scheduleFrame();
+        return;
     }
 
-    function select(symbol) {
-        selected = symbol;
-        for (const tab of el("tabs").children) tab.ariaSelected = String(tab.textContent === symbol);
-        render();
+    const market = markets.get(book.symbol) ?? addMarket(book.symbol);
+    if (!market) return;
+    if (!accept(market, book)) {
+        stats.outdated++;
+        return;
     }
 
-    function updateLast(market, price) {
-        if (price < 0 || price === market.last) return;
-        if (market.last !== null) market.direction = price > market.last ? "up" : "down";
-        market.last = price;
+    if (market.isDirty) stats.coalesced++;
+    const last = market.book?.lastPrice ?? -1;
+    if (last !== -1 && book.lastPrice !== -1 && book.lastPrice !== last) market.direction = Math.sign(book.lastPrice - last);
+    market.book = book;
+    market.receivedAt = start;
+    market.isStale = !isFresh(market);
+    market.isDirty = true;
+    if (isCrossed(book)) stats.crossed++;
+    else if (book.bids.length && book.asks.length) market.history.add(book.timestamp, book.bids[0].price + book.asks[0].price);
+    scheduleFrame();
+    stats.processing.add(performance.now() - start);
+}
+
+// ---------------------------------------------------------------- Clock and freshness
+
+// The Gateway's time, carried on by the monotonic clock: the computer's own time may be wrong.
+const clock = { offset: 0, roundTrip: Infinity };
+const serverNow = () => performance.now() + clock.offset;
+
+async function synchronizeClock() {
+    const sent = performance.now();
+    const time = await connection.invoke("GetServerTime").catch(() => null);
+    if (!Number.isSafeInteger(time)) return;
+
+    const roundTrip = performance.now() - sent;
+    const offset = time - (sent + roundTrip / 2);
+    // The fastest answer is the most exact one, unless it is contradicted by now (computer slept).
+    if (roundTrip <= clock.roundTrip || Math.abs(offset - clock.offset) > roundTrip + clock.roundTrip) {
+        clock.offset = offset;
+        clock.roundTrip = roundTrip;
+    }
+}
+
+function isFresh(market) {
+    if (connectionState !== "connected") return false;
+    return performance.now() - market.receivedAt < STALE_MS &&
+        (clock.roundTrip === Infinity || serverNow() - market.book.timestamp < STALE_MS);
+}
+
+function checkFreshness() {
+    for (const market of markets.values()) {
+        const isStale = !isFresh(market);
+        if (isStale === market.isStale) continue;
+        market.isStale = isStale;
+        market.isDirty = true;
+        scheduleFrame();
+    }
+}
+
+// ---------------------------------------------------------------- Drawing
+
+const el = Object.fromEntries(Array.from(document.querySelectorAll("[id]"), element => [element.id, element]));
+const rowsOf = body => Array.from(body.rows, row => ({ row, cells: row.cells, price: null, quantity: null, total: null, format: null, share: -1 }));
+const askRows = rowsOf(el.asks).reverse(); // the best price of both sides is next to the middle
+const bidRows = rowsOf(el.bids);
+
+function setText(element, text) {
+    if (element.textContent !== text) element.textContent = text;
+}
+
+/** Shows the last two decimals larger than the rest. */
+function setQuote(element, text) {
+    if (element.textContent === text) return;
+    const point = text.indexOf(".");
+    const cut = point < 0 ? 0 : Math.max(point + 1, text.length - 2);
+    if (cut === 0) {
+        element.textContent = text;
+        return;
+    }
+    if (element.childNodes.length !== 2) element.replaceChildren(document.createElement("span"), "");
+    element.firstChild.textContent = text.slice(0, cut);
+    element.lastChild.data = text.slice(cut);
+}
+
+function drawSide(rows, levels, format, largest) {
+    let total = 0;
+    for (let i = 0; i < LEVELS; i++) {
+        const shown = rows[i], level = levels[i];
+        const price = level ? level.price : null, quantity = level ? level.quantity : null;
+        if (level) total += quantity;
+        const sum = level ? total : null;
+        if (shown.price !== price || shown.format !== format) shown.cells[0].textContent = level ? priceText(price, format) : "";
+        if (shown.quantity !== quantity) shown.cells[1].textContent = level ? integer.format(quantity) : "";
+        if (shown.total !== sum) shown.cells[2].textContent = level ? integer.format(sum) : "";
+        const share = level ? Math.ceil(200 * quantity / largest) / 200 : 0;
+        if (shown.share !== share) shown.row.style.setProperty("--share", share);
+        shown.price = price;
+        shown.quantity = quantity;
+        shown.total = sum;
+        shown.format = format;
+        shown.share = share;
+    }
+}
+
+function drawBook(market) {
+    const { bids, asks, lastPrice } = market.book, format = market.format;
+    let largest = 1;
+    for (let i = 0; i < LEVELS; i++) {
+        if (i < bids.length && bids[i].quantity > largest) largest = bids[i].quantity;
+        if (i < asks.length && asks[i].quantity > largest) largest = asks[i].quantity;
+    }
+    drawSide(askRows, asks, format, largest);
+    drawSide(bidRows, bids, format, largest);
+
+    const hasBoth = bids.length > 0 && asks.length > 0, crossed = isCrossed(market.book);
+    const ticks = hasBoth ? asks[0].price - bids[0].price : 0;
+    setQuote(el.last, lastPrice === -1 ? "–" : priceText(lastPrice, format));
+    setQuote(el.bid, bids.length ? priceText(bids[0].price, format) : "–");
+    setQuote(el.ask, asks.length ? priceText(asks[0].price, format) : "–");
+    setText(el.spread, hasBoth ? `${integer.format(ticks)} ${Math.abs(ticks) === 1 ? "tick" : "ticks"}` : "–");
+    setText(el.mid, hasBoth && !crossed ? midText(bids[0].price + asks[0].price, format) : "");
+    setText(el["mid-note"], crossed ? "Bid is not below ask" : hasBoth ? "Mid price"
+        : bids.length ? "No sell orders" : asks.length ? "No buy orders" : "The order book is empty");
+
+    const direction = market.direction > 0 ? "up" : market.direction < 0 ? "down" : "";
+    setText(el.arrow, direction === "up" ? "▲" : direction === "down" ? "▼" : "");
+    if (el.arrow.className !== direction) {
+        el.arrow.className = direction;
+        if (direction) el.arrow.role = "img", el.arrow.ariaLabel = direction === "up" ? "Up" : "Down";
     }
 
-    function renderSide(body, symbol, levels, largest, isAsk) {
-        while (body.rows.length < LEVELS) {
-            const row = body.insertRow();
-            for (let i = 0; i < 3; i++) row.insertCell();
-        }
+    el.layout.classList.toggle("stale", market.isStale);
+    setText(el.notice, market.isStale ? `Old prices from ${dateTime.format(market.book.timestamp)}` : "");
+}
 
-        let total = 0;
-        for (let i = 0; i < LEVELS; i++) {
-            // The best price of both sides is next to the spread.
-            const row = body.rows[isAsk ? LEVELS - 1 - i : i];
-            const level = levels[i];
-            total += level?.quantity ?? 0;
-            row.cells[0].textContent = level ? format(symbol, level.price) : "";
-            row.cells[1].textContent = level ? level.quantity.toLocaleString("en-US") : "";
-            row.cells[2].textContent = level ? total.toLocaleString("en-US") : "";
-            const width = level ? 100 * level.quantity / largest : 0;
-            const color = isAsk ? "rgba(255,107,129,.22)" : "rgba(102,252,241,.18)";
-            row.style.background = `linear-gradient(to left, ${color} ${width}%, transparent ${width}%)`;
-        }
+function drawChart(market) {
+    const { history, format } = market, size = history.size;
+    if (size === 0) {
+        el.line.setAttribute("d", "");
+        setText(el["chart-range"], "");
+        setText(el.change, "");
+        return;
     }
 
-    function renderChart(symbol, history) {
-        const values = history.map(point => point.middle);
-        const low = Math.min(...values), high = Math.max(...values);
-        const end = history.at(-1)?.time ?? 0;
-        el("chartLine").setAttribute("points", history.map(point => {
-            const x = 300 - 300 * (end - point.time) / CHART_MS;
-            const y = high === low ? 35 : 65 - 60 * (point.middle - low) / (high - low);
-            return `${x.toFixed(1)},${y.toFixed(1)}`;
-        }).join(" "));
-        el("range").textContent = values.length ? `${format(symbol, low, 1)} – ${format(symbol, high, 1)}` : "";
+    let low = Infinity, high = -Infinity;
+    for (let i = 0; i < size; i++) {
+        const mid = history.mid(i);
+        if (mid < low) low = mid;
+        if (mid > high) high = mid;
     }
 
-    function render() {
-        const market = markets.get(selected);
-        if (!market) return;
-
-        el("last").textContent = market.last === null
-            ? "–"
-            : { up: "▲ ", down: "▼ " }[market.direction] ?? "";
-        if (market.last !== null) el("last").textContent += format(selected, market.last);
-        el("last").className = `last ${market.direction}`;
-
-        const bids = market.book?.bids ?? [], asks = market.book?.asks ?? [];
-        const largest = Math.max(1, ...bids.concat(asks).map(level => level.quantity));
-        renderSide(el("asks"), selected, asks, largest, true);
-        renderSide(el("bids"), selected, bids, largest, false);
-
-        const bid = bids[0]?.price, ask = asks[0]?.price;
-        const hasBoth = bid !== undefined && ask !== undefined;
-        const ticks = hasBoth ? ask - bid : 0;
-        el("bid").textContent = bid === undefined ? "–" : format(selected, bid);
-        el("ask").textContent = ask === undefined ? "–" : format(selected, ask);
-        el("spread").textContent = hasBoth ? `${ticks} ${ticks === 1 ? "tick" : "ticks"}` : "–";
-        el("middle").textContent = hasBoth
-            ? `Middle ${format(selected, (bid + ask) / 2, 1)}`
-            : market.book ? (bids.length + asks.length ? "One side of the book is empty" : "The book is empty") : "Waiting for the order book";
-        renderChart(selected, market.history);
+    const end = history.time(size - 1);
+    let path = "";
+    for (let i = 0; i < size; i++) {
+        const time = history.time(i);
+        const x = Math.round(6000 - 6000 * (end - time) / CHART_MS);
+        const y = high === low ? 500 : Math.round(950 - 900 * (history.mid(i) - low) / (high - low));
+        path += `${i === 0 || time - history.time(i - 1) > CHART_GAP_MS ? "M" : "L"}${x} ${y}`;
     }
+    el.line.setAttribute("d", path);
 
-    // The last stored trade. The order book brings a newer price once the engine runs.
-    connection.on("ReceiveMarketUpdate", (symbol, rawPrice) => {
-        const market = marketOf(symbol);
-        if (market.book) return;
-        updateLast(market, rawPrice);
-        if (symbol === selected) render();
+    setText(el["chart-range"], `Low ${midText(low, format)}, high ${midText(high, format)}`);
+    const first = history.mid(0), seconds = Math.round((end - history.time(0)) / 1000);
+    const change = (history.mid(size - 1) - first) / (first + 2 * format.offset);
+    setText(el.change, seconds ? `Mid price ${percent.format(change)} in ${seconds} s` : "");
+}
+
+function drawTab(market) {
+    const price = market.book.lastPrice === -1 ? "No trades" : priceText(market.book.lastPrice, market.format);
+    setText(market.tab.lastChild, market.isStale ? `${price} (old)` : price);
+}
+
+function drawStatus() {
+    const market = selected;
+    const isLive = connectionState === "connected" && market !== null && !market.isStale;
+    setText(el.status, isLive ? "Live"
+        : connectionState !== "connected" ? STATUS[connectionState]
+        : market ? "Connected, but prices are old" : "Connected");
+    el.status.classList.toggle("live", isLive);
+    if (!market && stats.rejected) {
+        setText(el["empty-title"], "Order books cannot be read");
+        setText(el["empty-text"], "Reload the page. If that does not help, the engine and the Gateway run different versions.");
+    }
+}
+
+let isFrameScheduled = false, isChartDirty = false, chartDrawnAt = -Infinity;
+
+/** Any number of messages between two screen refreshes causes one drawing. */
+function scheduleFrame() {
+    if (isFrameScheduled || document.hidden) return;
+    isFrameScheduled = true;
+    requestAnimationFrame(drawFrame);
+}
+
+function drawFrame() {
+    isFrameScheduled = false;
+    const start = performance.now();
+    for (const market of markets.values()) {
+        if (!market.isDirty) continue;
+        market.isDirty = false;
+        market.format = sameFormat(market.format, market.book.priceFormat);
+        drawTab(market);
+        if (market !== selected) continue;
+        drawBook(market);
+        isChartDirty = true;
+        if (!market.isStale && clock.roundTrip !== Infinity) stats.latency.add(Math.max(0, serverNow() - market.book.timestamp));
+    }
+    // If it is too early for the chart, the next book or the next second brings another frame.
+    if (isChartDirty && selected && start - chartDrawnAt >= CHART_DRAW_MS) {
+        isChartDirty = false;
+        chartDrawnAt = start;
+        drawChart(selected);
+    }
+    drawStatus();
+    stats.frames++;
+    stats.rendering.add(performance.now() - start);
+}
+
+/** Keeps the old object if nothing changed, so rows can compare formats by reference. */
+function sameFormat(old, format) {
+    return old && old.offset === format.offset && old.decimals === format.decimals ? old : format;
+}
+
+// ---------------------------------------------------------------- Instruments
+
+const wantedSymbol = () => decodeURIComponent(location.hash.slice(1));
+const isPair = symbol => /^[A-Z]{6}$/.test(symbol);
+const nameOf = symbol => isPair(symbol) ? `${symbol.slice(0, 3)}/${symbol.slice(3)}` : symbol;
+
+/** Returns null when the page is full of instruments that are all in use. */
+function addMarket(symbol) {
+    if (markets.size >= MAX_MARKETS && !removeOldestMarket()) return null;
+
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.role = "tab";
+    tab.id = `tab-${symbol}`;
+    tab.dataset.symbol = symbol;
+    tab.tabIndex = -1;
+    tab.ariaSelected = "false";
+    tab.setAttribute("aria-controls", "market");
+    const name = document.createElement("b");
+    name.id = `name-${symbol}`;
+    name.textContent = nameOf(symbol);
+    tab.append(name, document.createElement("span"));
+    el.tabs.insertBefore(tab, Array.prototype.find.call(el.tabs.children, other => other.dataset.symbol > symbol) ?? null);
+
+    const market = { symbol, tab, book: null, format: null, direction: 0, history: new History(), receivedAt: 0, isStale: false, isDirty: false };
+    markets.set(symbol, market);
+    if (!selected || symbol === wantedSymbol()) select(market);
+    return market;
+}
+
+function removeOldestMarket() {
+    let oldest = null;
+    for (const market of markets.values())
+        if (market !== selected && market.isStale && (!oldest || market.receivedAt < oldest.receivedAt)) oldest = market;
+    if (!oldest) return false;
+    oldest.tab.remove();
+    return markets.delete(oldest.symbol);
+}
+
+function select(market) {
+    if (selected) {
+        selected.tab.ariaSelected = "false";
+        selected.tab.tabIndex = -1;
+    }
+    selected = market;
+    market.tab.ariaSelected = "true";
+    market.tab.tabIndex = 0;
+    el.market.setAttribute("aria-labelledby", `name-${market.symbol}`);
+    el["book-title"].textContent = `Order book, ${nameOf(market.symbol)}`;
+    el["price-title"].textContent = isPair(market.symbol) ? `Price (${market.symbol.slice(3)})` : "Price";
+    el.empty.hidden = true;
+    el.market.hidden = false;
+    market.isDirty = market.book !== null;
+    chartDrawnAt = -Infinity;
+    scheduleFrame();
+}
+
+/** Chosen by the user: also remembered in the address, for reloads and bookmarks. */
+function choose(tab) {
+    const market = markets.get(tab?.dataset.symbol);
+    if (!market || market === selected) return;
+    history.replaceState(null, "", `#${encodeURIComponent(market.symbol)}`);
+    select(market);
+    tab.focus();
+    tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+el.tabs.addEventListener("click", event => choose(event.target.closest("[role=tab]")));
+el.tabs.addEventListener("keydown", event => {
+    const tabs = el.tabs.children, at = Array.prototype.indexOf.call(tabs, selected?.tab);
+    const target = {
+        ArrowRight: (at + 1) % tabs.length, ArrowLeft: (at - 1 + tabs.length) % tabs.length, Home: 0, End: tabs.length - 1
+    }[event.key];
+    if (target === undefined || event.ctrlKey || event.altKey || event.metaKey) return;
+    event.preventDefault();
+    choose(tabs[target]);
+});
+
+// ---------------------------------------------------------------- Connection
+
+const STATUS = {
+    connecting: "Connecting",
+    waiting: "Disconnected, trying again",
+    paused: "Paused in the background",
+    signedOut: "Sign-in required",
+    broken: "The page did not load completely. Reload it"
+};
+let connectionState = "connecting";
+let connectedAt = 0, attempt = 0, retryTimer = 0, secondTimer = 0, backgroundTimer = 0, renewTimer = 0;
+
+const connection = globalThis.signalR && new signalR.HubConnectionBuilder()
+    .withUrl("/markethub", { timeout: 10_000 })
+    .withServerTimeout(SILENCE_MS)
+    .configureLogging(signalR.LogLevel.None) // failures are handled and shown here
+    .build();
+
+function setConnectionState(state) {
+    connectionState = state;
+    clearTimeout(retryTimer);
+    clearInterval(secondTimer);
+    if (state === "connected") secondTimer = setInterval(everySecond, 1_000);
+    checkFreshness();
+    showSession();
+    scheduleFrame();
+}
+
+async function connect() {
+    if (connectionState === "connected") return;
+    setConnectionState("connecting");
+    try {
+        await connection.start();
+    } catch (error) {
+        if (connectionState === "connecting") retry(error);
+        return;
+    }
+    connectedAt = performance.now();
+    clock.roundTrip = Infinity;
+    setConnectionState("connected");
+    await synchronizeClock();
+    checkFreshness();
+}
+
+/** Waits longer after every failure, and never exactly as long as the other clients. */
+function retry(error) {
+    if (/\b40[13]\b/.test(error?.message)) {
+        localStorage.removeItem(SESSION_KEY);
+        setConnectionState("signedOut");
+        openSignIn();
+        return;
+    }
+    setConnectionState("waiting");
+    const longest = Math.min(RETRY_MAX_MS, 500 * 2 ** Math.min(attempt++, 10));
+    retryTimer = setTimeout(connect, longest / 2 + Math.random() * longest / 2);
+}
+
+function pause() {
+    setConnectionState("paused");
+    return connection.stop();
+}
+
+/** Tries at once when there is a reason to expect success. */
+function resume() {
+    if (connectionState === "connected" || connectionState === "connecting") return;
+    attempt = 0;
+    connect();
+}
+
+/** Runs only while the page is connected. */
+function everySecond() {
+    checkFreshness();
+    if (document.hidden) return;
+    if (isChartDirty) scheduleFrame();
+    const seconds = Math.round((performance.now() - connectedAt) / 1000);
+    if (seconds >= 10) attempt = 0;
+    if (seconds % 10 === 0) synchronizeClock();
+    const latency = selected && !selected.isStale ? stats.latency.percentiles(.5) : null;
+    setText(el.latency, latency ? `Latency ${Math.round(latency[0])} ms` : "Latency –");
+    if (el.diagnostics.open) drawDiagnostics();
+}
+
+document.addEventListener("visibilitychange", () => {
+    clearTimeout(backgroundTimer);
+    if (document.hidden) {
+        backgroundTimer = setTimeout(pause, BACKGROUND_MS);
+    } else {
+        checkFreshness();
+        scheduleFrame();
+        resume();
+    }
+});
+addEventListener("online", resume);
+// An open connection would keep the page out of the browser's back/forward cache.
+addEventListener("pagehide", pause);
+addEventListener("pageshow", event => { if (event.persisted) resume(); });
+
+// ---------------------------------------------------------------- Session
+
+// The token is exchanged for a cookie that scripts cannot read, and kept nowhere else.
+
+function openSignIn() {
+    if (!el["sign-in"].open) el["sign-in"].showModal();
+}
+
+function showSession() {
+    const left = Number(localStorage.getItem(SESSION_KEY)) - Date.now();
+    clearTimeout(renewTimer);
+    el["sign-out"].hidden = left <= 0;
+    el["sign-in-open"].hidden = connectionState !== "signedOut" && (left <= 0 || left > RENEW_MS);
+    setText(el["sign-in-open"], connectionState === "signedOut" ? "Sign in" : "Renew sign-in");
+    if (left > RENEW_MS) renewTimer = setTimeout(showSession, Math.min(left - RENEW_MS + 1, 2 ** 31 - 1));
+}
+
+async function signIn(token) {
+    const response = await fetch("/session", { method: "POST", headers: { Authorization: `Bearer ${token}` } }).catch(() => null);
+    if (!response?.ok) {
+        return response?.status === 401 ? "This token is not valid or has expired."
+            : response?.status === 413 ? "This token is too large."
+            : "The Gateway did not answer. Try again.";
+    }
+    const { expiresAt } = await response.json();
+    localStorage.setItem(SESSION_KEY, expiresAt ?? Number.MAX_SAFE_INTEGER);
+    // A running connection takes over the new session without missing a price.
+    if (connectionState === "connected") await connection.refreshAuthentication().catch(() => connection.stop());
+    else resume();
+    showSession();
+    return "";
+}
+
+el["sign-in-open"].addEventListener("click", openSignIn);
+el["sign-in-form"].addEventListener("submit", async event => {
+    event.preventDefault();
+    const token = el.token.value.trim();
+    el.token.value = "";
+    el["sign-in-error"].textContent = await signIn(token);
+    if (!el["sign-in-error"].textContent) el["sign-in"].close();
+});
+el["sign-out"].addEventListener("click", async () => {
+    const response = await fetch("/session", { method: "DELETE" }).catch(() => null);
+    if (!response?.ok) return;
+    localStorage.removeItem(SESSION_KEY);
+    await pause();
+    setConnectionState("signedOut");
+});
+
+// ---------------------------------------------------------------- Diagnostics
+
+const metrics = new Map(); // label -> dd
+let measured = { at: 0, messages: 0, frames: 0 };
+
+function drawMetric(label, value) {
+    let dd = metrics.get(label);
+    if (!dd) {
+        const row = document.createElement("div"), dt = document.createElement("dt");
+        dd = document.createElement("dd");
+        dt.textContent = label;
+        row.append(dt, dd);
+        el.metrics.append(row);
+        metrics.set(label, dd);
+    }
+    setText(dd, String(value));
+}
+
+function drawDiagnostics() {
+    const now = performance.now(), seconds = (now - measured.at) / 1000;
+    const spread = samples => samples.percentiles(.5, .95, .99)?.map(ms => ms.toFixed(ms < 10 ? 2 : 0)).join(" / ") ?? "–";
+    let stale = 0;
+    for (const market of markets.values()) if (market.isStale) stale++;
+    drawMetric("Messages per second", Math.round((stats.messages - measured.messages) / seconds));
+    drawMetric("Drawings per second", Math.round((stats.frames - measured.frames) / seconds));
+    drawMetric("Engine to screen, p50 / p95 / p99 ms", spread(stats.latency));
+    drawMetric("Processing a message, ms", spread(stats.processing));
+    drawMetric("Drawing, ms", spread(stats.rendering));
+    drawMetric("Books merged into one drawing", stats.coalesced);
+    drawMetric("Books skipped on the way", stats.skipped);
+    drawMetric("Outdated or repeated books", stats.outdated);
+    drawMetric("Invalid messages", stats.rejected);
+    drawMetric("Crossed books", stats.crossed);
+    drawMetric("Instruments with old prices", `${stale} of ${markets.size}`);
+    drawMetric("Reconnects", stats.reconnects);
+    drawMetric("Frames over 50 ms", hasLongFrames ? stats.longFrames : "Not supported");
+    drawMetric("Memory", performance.memory ? `${(performance.memory.usedJSHeapSize / 2 ** 20).toFixed(1)} MB` : "Not supported");
+    measured = { at: now, messages: stats.messages, frames: stats.frames };
+}
+
+const hasLongFrames = PerformanceObserver.supportedEntryTypes.includes("long-animation-frame");
+if (hasLongFrames)
+    new PerformanceObserver(list => { stats.longFrames += list.getEntries().length; }).observe({ type: "long-animation-frame" });
+el.diagnostics.addEventListener("toggle", () => { if (el.diagnostics.open) drawDiagnostics(); });
+
+// ---------------------------------------------------------------- Start
+
+localStorage.removeItem("falconfx_token"); // earlier versions kept the token itself here
+
+if (connection) {
+    connection.on("ReceiveOrderBook", receive);
+    // Sent to all clients. This page takes the last price from the order book, which is newer.
+    connection.on("ReceiveMarketUpdate", () => {});
+    connection.onclose(error => {
+        if (connectionState === "paused" || connectionState === "signedOut") return;
+        stats.reconnects++;
+        retry(error);
     });
-
-    connection.on("ReceiveOrderBook", book => {
-        const market = marketOf(book.symbol);
-        lastBookAt = Date.now();
-        market.book = book;
-        updateLast(market, book.lastPrice);
-        if (book.bids.length && book.asks.length) {
-            const time = Date.now();
-            market.history.push({ time, middle: (book.bids[0].price + book.asks[0].price) / 2 });
-            while (market.history[0].time < time - CHART_MS) market.history.shift();
-        }
-
-        if (book.symbol === selected) render();
-    });
-
-    let isConnected = false;
-    let lastBookAt = 0;
-
-    function showStatus(text, connected) {
-        isConnected = connected;
-        const isLive = connected && Date.now() - lastBookAt < STALE_MS;
-        if (connected && !isLive) text = "Connected, no order books from the engine";
-        el("connectionStatus").textContent = text;
-        el("indicator").classList.toggle("active", isLive);
-        document.querySelector("table").style.opacity = isLive ? "" : "0.4"; // these prices are old
-    }
-
-    setInterval(() => { if (isConnected) showStatus("Live", true); }, 500);
-
-    connection.onreconnecting(() => showStatus("Reconnecting", false));
-    connection.onreconnected(() => showStatus("Live", true));
-
-    // Automatic reconnect gives up after a few attempts; keep trying afterwards.
-    connection.onclose(() => {
-        showStatus("Disconnected", false);
-        setTimeout(start, 5000);
-    });
-
-    async function start() {
-        try {
-            await connection.start();
-            showStatus("Live", true);
-        } catch (err) {
-            console.error(err);
-            setTimeout(start, 5000);
-        }
-    }
-
-    start();
+    connect();
+} else {
+    setConnectionState("broken");
+}
 </script>
 </body>
 </html>

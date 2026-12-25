@@ -34,9 +34,13 @@ public sealed class MarketHub : Hub<IMarketClient>
 
         foreach (var (symbol, price) in _latestPrices?.All ?? [])
             await Clients.Caller.ReceiveMarketUpdate(symbol, price);
-        foreach (var book in _latestBooks?.All ?? [])
+        // In a fixed order, so that the page can add one instrument after the other without moving any.
+        foreach (var book in (_latestBooks?.All ?? []).OrderBy(b => b.Symbol, StringComparer.Ordinal))
             await Clients.Caller.ReceiveOrderBook(book);
     }
+
+    /// <summary>Unix milliseconds. Browsers compare it with their own clock to tell how old a book is.</summary>
+    public long GetServerTime() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {

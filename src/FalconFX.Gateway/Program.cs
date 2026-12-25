@@ -1,8 +1,10 @@
+using System.IO.Compression;
 using System.Text;
 using FalconFX.Gateway;
 using FalconFX.Gateway.Hubs;
 using FalconFX.Gateway.Workers;
 using FalconFX.ServiceDefaults;
+using Microsoft.AspNetCore.ResponseCompression;
 
 Console.OutputEncoding = Encoding.UTF8;
 
@@ -10,6 +12,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
 var authEnabled = builder.AddFalconJwtAuthentication();
+if (authEnabled) builder.Services.AddBrowserSession();
 // A connected browser holds its slot for as long as the page is open, and one office or mobile
 // network can share an address, so the concurrency limit is far higher than for plain requests.
 builder.AddFalconRateLimiting(maxConcurrentPerIp: 1_000);
@@ -27,8 +30,23 @@ builder.Services.AddHealthChecks()
 // 2. Configure SignalR. No Redis backplane: every Gateway instance subscribes to the market
 //    data channel itself and serves its own clients, so a backplane would deliver each update
 //    once per instance.
-builder.Services.AddSignalR()
+builder.Services.AddSignalR(options =>
+    {
+        // Clients only listen, so nothing they send is large. The short interval lets them notice a
+        // dead connection within seconds; index.html gives up after three missed signals.
+        options.MaximumReceiveMessageSize = 4 * 1024;
+        options.KeepAliveInterval = TimeSpan.FromSeconds(5);
+    })
     .AddMessagePackProtocol(); // binary for .NET/TS clients; JSON stays active for index.html
+
+// Only the static page is compressed: compressing answers that contain secrets over HTTPS can leak them.
+builder.Services.AddResponseCompression(options =>
+{
+    options.EnableForHttps = true;
+    options.MimeTypes = ["text/html", "text/javascript"];
+});
+builder.Services.Configure<BrotliCompressionProviderOptions>(options => options.Level = CompressionLevel.Optimal);
+builder.Services.Configure<GzipCompressionProviderOptions>(options => options.Level = CompressionLevel.Optimal);
 
 // 3. Register Background Worker (Redis Listener)
 builder.Services.AddSingleton<LatestPrices>();
@@ -61,16 +79,21 @@ builder.Services.AddCors(options =>
     });
 });
 
+if (!builder.Environment.IsDevelopment())
+    builder.Services.AddHsts(options => options.MaxAge = TimeSpan.FromDays(365));
+
 var app = builder.Build();
 
 // Must run first so that rate limiting sees the real client address.
 app.UseFalconForwardedHeaders();
 
+if (!app.Environment.IsDevelopment()) app.UseHsts();
+
 app.Use((context, next) =>
 {
     var headers = context.Response.Headers;
     headers.XContentTypeOptions = "nosniff";
-    headers.ContentSecurityPolicy = "base-uri 'none'; object-src 'none'; frame-ancestors 'none'";
+    headers.ContentSecurityPolicy = BrowserSecurity.DefaultPolicy;
     headers["Referrer-Policy"] = "no-referrer";
     return next(context);
 });
@@ -78,9 +101,12 @@ app.Use((context, next) =>
 app.MapDefaultEndpoints();
 
 // Enable Static Files (Serves index.html from wwwroot)
+var staticFiles = new StaticFileOptions { OnPrepareResponse = BrowserSecurity.PrepareResponse };
+app.UseResponseCompression();
 app.UseDefaultFiles();
-app.UseStaticFiles();
+app.UseStaticFiles(staticFiles);
 
+app.UseWebSocketOriginCheck(allowedOrigins ?? []);
 app.UseCors("GatewayCors");
 app.UseRateLimiter();
 
@@ -96,12 +122,21 @@ else
 }
 
 // Authorization is applied by endpoint routing, never by a hardcoded attribute.
-var hubEndpoint = app.MapHub<MarketHub>("/markethub")
+var hubEndpoint = app.MapHub<MarketHub>("/markethub", options =>
+    {
+        // A page can replace its token without reconnecting. If it does not, the connection ends
+        // together with the token.
+        options.CloseOnAuthenticationExpiration = authEnabled;
+        options.EnableAuthenticationRefresh = authEnabled;
+    })
     .RequireRateLimiting(RateLimitingExtensions.EdgePolicyName);
 if (authEnabled)
+{
     hubEndpoint.RequireAuthorization();
+    app.MapBrowserSession();
+}
 
 // Fallback for SPA (Single Page Application)
-app.MapFallbackToFile("index.html");
+app.MapFallbackToFile("index.html", staticFiles);
 
 await app.RunAsync();

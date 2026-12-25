@@ -28,7 +28,11 @@ public class BookSubscriberTests
         Symbol = symbol,
         LastPrice = 100,
         Bids = { new PriceLevel { Price = bid, Quantity = 5 }, new PriceLevel { Price = bid - 1, Quantity = 7 } },
-        Asks = { new PriceLevel { Price = bid + 2, Quantity = 3 } }
+        Asks = { new PriceLevel { Price = bid + 2, Quantity = 3 } },
+        Epoch = 7,
+        Sequence = 3,
+        Timestamp = 1_000,
+        PriceFormat = new PriceFormat { Offset = 10_900, Decimals = 4, MinPrice = 1, MaxPrice = 199 }
     }.ToByteArray();
 
     [Fact]
@@ -40,7 +44,8 @@ public class BookSubscriberTests
 
         _latest.All.Should().HaveCount(2);
         _latest.All.Single(b => b.Symbol == "EURUSD").Should().BeEquivalentTo(new OrderBookView(
-            "EURUSD", 100, [new BookLevelView(98, 5), new BookLevelView(97, 7)], [new BookLevelView(100, 3)]));
+            "EURUSD", 100, [new BookLevelView(98, 5), new BookLevelView(97, 7)], [new BookLevelView(100, 3)],
+            7, 3, 1_000, new PriceFormatView(10_900, 4, 1, 199)));
     }
 
     [Fact]

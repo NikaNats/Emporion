@@ -168,6 +168,7 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 - **Runtime Tuning**: TieredPGO; Server GC in the engine, TradeProcessor and Gateway (workstation GC in MarketMaker to save memory); the matching engine runs in `SustainedLowLatency` mode.
 - **Optional CPU Affinity / Sharding**: Set `Engine:PinCore` to pin the matching core (Windows and Linux). `Engine:ShardCount` (>1) creates one dedicated thread per instrument shard. Sharded mode cannot snapshot, so the engine refuses to start unless `Engine:AllowVolatileSharding=true` accepts that resting orders are lost on restart.
 - **SignalR MessagePack**: The binary protocol is offered alongside JSON; `index.html` uses JSON.
+- **Browser Terminal**: `index.html` is one file without a framework or build step: 12 KB compressed, plus 15 KB of SignalR. It handles every message but draws at most once per screen refresh, and only what has changed. See [Web Terminal](#web-terminal).
 
 ### 🛡️ Resilience & Reliability
 
@@ -185,7 +186,7 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 - **Stream DoS Protection**: Each gRPC stream permits at most 16,384 in-flight orders, so a client that stops reading throttles only itself. Messages are limited to 32 KB, order shape is validated, and each client is throttled to `Engine:MaxOrdersPerSecondPerClient`.
 - **IDOR Protection**: When JWT auth is enabled, `AccountId` is bound to the authenticated `account_id` claim; a mismatched client-supplied account is rejected with `PermissionDenied`. A cancel only succeeds for the account that placed the order.
 - **Edge Rate Limiting**: The gRPC endpoint and SignalR hub use a per-IP token bucket (200/s), and requests share a per-IP concurrency cap (64 for the engine, 1,000 for the Gateway because every open page holds one) that health probes skip. Change them with `RateLimiting:RequestsPerSecondPerIp` and `RateLimiting:MaxConcurrentPerIp`. Behind a reverse proxy, list its addresses in `ForwardedHeaders:KnownProxies` so limits apply to real client IPs.
-- **Browser Headers**: The Gateway sends `nosniff`, `Referrer-Policy: no-referrer` and a CSP restricting framing, `<base>` and plugins. It does not restrict scripts, because `index.html` uses inline script and style.
+- **Browser Security**: A strict CSP allows only the inline script and style of `index.html`, by hashes that the Gateway computes from the file, and Trusted Types are enforced. WebSockets are only accepted from the Gateway's own origin and `Cors:AllowedOrigins`. The Gateway also sends `nosniff`, `Referrer-Policy: no-referrer` and, outside Development, HSTS.
 - **Snapshot Integrity**: Snapshots carry a SHA-256 checksum that detects corruption (not tampering, so protect the directory). An unreadable file is moved to `*.stale` and treated like a missing snapshot.
 - **Memory Safety**: Checked price-range arithmetic and `Debug.Assert` bounds/double-free guards in `OrderPool`. Each instrument holds up to 500,000 resting orders by default (`Engine:OrderPoolSize`); pool memory pages are touched only as slots are used.
 
@@ -318,7 +319,8 @@ FalconFX/
 │   ├── FalconFX.Gateway/           # SignalR fan-out
 │   │   ├── Workers/RedisSubscriber.cs
 │   │   ├── Hubs/MarketHub.cs
-│   │   └── wwwroot/index.html
+│   │   ├── BrowserSecurity.cs      # Script policy, origin check, session cookie
+│   │   └── wwwroot/index.html      # Web terminal
 │   ├── FalconFX.MarketMaker/       # Simulated market makers and traders
 │   ├── FalconFX.MatchingEngine/    # Core matching logic
 │   │   ├── EngineWorker.cs         # Dedicated-thread matching core
@@ -341,6 +343,7 @@ FalconFX/
 └── tests/
     ├── FalconFX.MatchingEngine.Tests/   # Unit + stress tests
     ├── FalconFX.Gateway.Tests/
+    ├── FalconFX.Web.Tests/              # The page in real browsers (Playwright)
     ├── FalconFX.TradeProcessor.Tests/
     ├── FalconFX.IntegrationTests/       # Aspire/Testcontainers (requires Docker)
     └── FalconFX.Benchmarks/
@@ -381,7 +384,32 @@ FalconFX/
 - Passes the order books on to the browser, which shows bid, ask, spread and depth of every instrument.
 - Subscribes to Redis `market_updates` in order, coalesces by symbol and broadcasts to its own SignalR clients. Every instance receives every Redis message, so there is no SignalR backplane (it would deliver duplicates).
 - Uses an instance-scoped symbol pool (no cross-test static state).
+- Tells clients its time (`GetServerTime`), so they can see how old a book is whatever their own clock says.
 - Protects `/markethub` with JWT when `Auth:Authority` is configured; Development remains anonymous for local clients.
+
+### Web Terminal
+
+`wwwroot/index.html` shows the last price, best bid and ask, a one-minute chart and ten levels of every instrument.
+
+- **Correct prices**: Prices stay integers until they become text. How to show them (`PriceFormat`) comes from the engine's `InstrumentCatalog` with every book, so the page knows no instrument itself. Messages with a wrong shape, range or order are rejected.
+- **Order**: Every book has an epoch (engine start) and a sequence. Older and repeated books are dropped. A missed one needs no repair, because every message is a complete book and the next arrives within a second.
+- **Old prices**: Each instrument goes stale by itself after three seconds without a new book. Its prices turn grey and show their time.
+- **Connection**: Reconnects after 0.25 to 30 seconds with random pauses. A page in the background for five minutes disconnects and returns when it is shown.
+- **Bounded memory**: 601 chart points per instrument, at most 32 instruments.
+- **Diagnostics** in the footer shows message and drawing rates, latency percentiles, skipped, outdated and invalid books, reconnects and long frames.
+
+Measured in headless Chromium on a 4-vCPU cloud container, with generated books for three instruments (the page alone, without network):
+
+| Books per second | Drawings per second | Time per drawing, p50 / p99 | Main thread busy | Heap after 20 s |
+|---:|---:|---:|---:|---:|
+| 30 (engine today) | 31 | 0.1 / 0.6 ms | 8% | 2.3 MB |
+| 1,000 | 60 | 0.3 / 0.5 ms | 24% | 2.3 MB |
+| 10,000 | 60 | 0.3 / 0.5 ms | 28% | 2.3 MB |
+| 100,000 | 60 | 0.3 / 0.5 ms | 59% | 2.3 MB |
+
+Lighthouse rates performance, accessibility, best practices and SEO with 100 each on mobile and desktop.
+
+**Upgrade the engine and the Gateway together**: the page rejects books without a sequence and price format.
 
 ## 🚀 Getting Started
 
@@ -471,7 +499,9 @@ Kafka:SslCaLocation=...
 
 ### Authentication
 
-`Auth:Authority` and `Auth:Audience` configure JWT bearer authentication for the gRPC order stream and SignalR hub. Missing `Auth:Authority` fails fast outside Development; in Development the endpoints stay anonymous so `index.html` and E2E tests work without a token. Browser WebSocket clients pass the token via the `access_token` query string. `index.html` takes its token from `localStorage` (`falconfx_token`) only, not from the page URL.
+`Auth:Authority` and `Auth:Audience` configure JWT bearer authentication for the gRPC order stream and SignalR hub. Missing `Auth:Authority` fails fast outside Development; in Development the endpoints stay anonymous so `index.html` and E2E tests work without a token. Browser clients of your own can pass the token via the `access_token` query string.
+
+`index.html` asks for the token and exchanges it (`POST /session` with an `Authorization` header) for a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict` and ends with the token. The token itself is never stored where scripts can read it, and it is not part of any URL. Shortly before the end the page offers to renew the sign-in without disconnecting; otherwise the connection closes with the token. `DELETE /session` signs out in this browser, but a copied token stays valid until it expires. Tokens above 3,800 characters do not fit into a cookie. An identity provider with a login page is not included.
 
 ### Per-Instrument Configuration
 
@@ -549,6 +579,15 @@ dotnet test tests/FalconFX.Gateway.Tests/FalconFX.Gateway.Tests.csproj
 dotnet test tests/FalconFX.TradeProcessor.Tests/FalconFX.TradeProcessor.Tests.csproj
 ```
 
+The browser tests need Node.js. `page.spec.js` replaces the network; with `REDIS` set, `gateway.spec.js` also runs against the real Gateway, which has to be built first:
+
+```bash
+dotnet build src/FalconFX.Gateway -c Release
+cd tests/FalconFX.Web.Tests
+npm ci && npx playwright install
+REDIS=localhost:6379 npm test
+```
+
 Integration and chaos tests (`tests/FalconFX.IntegrationTests`) boot real Kafka/PostgreSQL/Redis containers through Aspire or Testcontainers and **require a healthy Docker daemon**. Without Docker they fail during `app.StartAsync()` with `Container runtime 'docker' was found but appears to be unhealthy`; this is an environment limitation, not a code failure.
 
 CI runs all of them on every pull request, together with a check for packages with known vulnerabilities.
@@ -593,6 +632,7 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ Simulated participants in the real order book: spread, depth, price discovery, inventories, no forgotten orders
 - ✅ Batched gRPC orders: one acknowledgement each and in order, none held back while a client is quiet
 - ✅ Native batch publishing against a real broker: order, delivery reports, full send queue, trace headers
+- ✅ Web terminal in Chromium, Firefox and WebKit: exact prices, message order, damaged data, stale prices, reconnects, sign-in, keyboard, WCAG 2.2 AA rules of axe, layout, 10,000 books per second
 - ✅ Trace headers do not accumulate in reused messages
 - ✅ Full-pipeline E2E and pause/resume chaos tests (Docker required)
 

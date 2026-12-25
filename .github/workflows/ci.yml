@@ -39,6 +39,28 @@ jobs:
           dotnet list FalconFX.slnx package --vulnerable --include-transitive | tee audit.txt
           ! grep -q "has the following vulnerable packages" audit.txt
 
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+    env:
+      REDIS: localhost:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+      - run: dotnet build src/FalconFX.Gateway -c Release
+      - run: npm ci && npm audit && npx playwright install --with-deps chromium firefox webkit
+        working-directory: tests/FalconFX.Web.Tests
+      - run: npm test
+        working-directory: tests/FalconFX.Web.Tests
+
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 30
