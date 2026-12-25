@@ -31,4 +31,8 @@ public struct XorShift64
         var range = (uint)(maxExclusive - minInclusive);
         return minInclusive + (int)(NextUint64() % range);
     }
+
+    /// <summary>Uniform in [0, 1).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public double NextDouble() => (NextUint64() >> 11) * (1.0 / (1UL << 53));
 }

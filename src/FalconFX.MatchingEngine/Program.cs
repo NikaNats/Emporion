@@ -92,6 +92,17 @@ builder.Services.AddSingleton(sp =>
 builder.Services.AddHostedService(sp => sp.GetRequiredService<EngineWorker>());
 builder.Services.AddHostedService<KafkaWorker>();
 
+// Market data for the Gateway. Optional: matching does not depend on Redis, so it has no health check.
+if (!string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("redis")))
+{
+    builder.AddRedisClient("redis", settings =>
+    {
+        settings.DisableHealthChecks = true;
+        settings.DisableTracing = true;
+    }, options => options.AbortOnConnectFail = false);
+    builder.Services.AddHostedService<DepthPublisher>();
+}
+
 // Real readiness probe: Kafka admin metadata must report at least one broker.
 builder.Services.AddHealthChecks().AddFalconKafkaCheck();
 

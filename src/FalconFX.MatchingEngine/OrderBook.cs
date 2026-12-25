@@ -17,6 +17,9 @@ public enum OrderResult : byte
     PartiallyFilled_PoolExhausted = 5
 }
 
+/// <summary>All orders that rest at one price.</summary>
+public readonly record struct BookLevel(long Price, long Quantity);
+
 /// <summary>
 ///     Ultra-low latency, zero-allocation L2 Order Book implementation.
 ///     Uses intrusive doubly-linked list structures embedded in pre-allocated OrderPool arrays,
@@ -26,9 +29,17 @@ public sealed class OrderBook
 {
     public const int DefaultCompletedOrderWindow = 32_768;
 
-    // Price level heads/tails stored in dense arrays for O(1) indexing
-    private readonly (int Head, int Tail)[] _asks;
-    private readonly (int Head, int Tail)[] _bids;
+    /// <summary>First and last order of a price (-1 = none) and the sum of their quantities.</summary>
+    private struct PriceLevel
+    {
+        public int Head;
+        public int Tail;
+        public long Quantity;
+    }
+
+    // Price levels stored in dense arrays for O(1) indexing
+    private readonly PriceLevel[] _asks;
+    private readonly PriceLevel[] _bids;
     private readonly long _minPrice;
 
     // Pre-sized at construction: no dictionary growth allocations on the trading path. Holds the
@@ -89,8 +100,8 @@ public sealed class OrderBook
         _minPrice = minPrice;
         _priceLevels = (int)levels;
 
-        _asks = new (int Head, int Tail)[_priceLevels];
-        _bids = new (int Head, int Tail)[_priceLevels];
+        _asks = new PriceLevel[_priceLevels];
+        _bids = new PriceLevel[_priceLevels];
         _orderIndex = new PrimitiveOrderMap(poolSize);
         _completed = new CompletedOrders(completedOrderWindow);
 
@@ -160,7 +171,8 @@ public sealed class OrderBook
             if (!canMatch) break;
 
             // Direct Unsafe array lookup bypasses bounds checks on hot path
-            var headIdx = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(oppositeBook), bestIndex).Head;
+            ref var level = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(oppositeBook), bestIndex);
+            var headIdx = level.Head;
             ref var makerOrder = ref _pool.Get(headIdx);
             var makerId = makerOrder.Id;
             var makerAccountId = makerOrder.AccountId;
@@ -188,6 +200,7 @@ public sealed class OrderBook
             incomingOrder.RemainingQuantity -= tradeQuantity;
             _pool.Guard(headIdx);
             makerOrder.Quantity -= tradeQuantity;
+            level.Quantity -= tradeQuantity;
 
             // If Maker Order fully filled -> Remove node from list and return index to pool
             if (makerOrder.Quantity == 0)
@@ -262,6 +275,7 @@ public sealed class OrderBook
         node.Prev = -1;
 
         _orderIndex.Set(order.Id, nodeIdx, order.AccountId);
+        level.Quantity += order.RemainingQuantity;
 
         if (level.Head == -1)
         {
@@ -294,11 +308,12 @@ public sealed class OrderBook
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void RemoveNode((int Head, int Tail)[] book, int priceIndex, int nodeIdx, bool isBid)
+    private void RemoveNode(PriceLevel[] book, int priceIndex, int nodeIdx, bool isBid)
     {
         ref var level = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(book), priceIndex);
         ref var node = ref _pool.Get(nodeIdx);
 
+        level.Quantity -= node.Quantity; // 0 after a complete fill
         var prev = node.Prev;
         var next = node.Next;
 
@@ -412,7 +427,7 @@ public sealed class OrderBook
         WriteCapturedOrders(writer);
     }
 
-    private void CaptureHeads((int Head, int Tail)[] book, PriceLevelBitset? bits, List<int> heads)
+    private void CaptureHeads(PriceLevel[] book, PriceLevelBitset? bits, List<int> heads)
     {
         heads.Clear();
         // Only populated levels are visited: scanning every slot would stall the matching thread.
@@ -461,7 +476,7 @@ public sealed class OrderBook
         writer.Write(chunk[..used]);
     }
 
-    private int NextLevel((int Head, int Tail)[] book, PriceLevelBitset? bits, int from)
+    private int NextLevel(PriceLevel[] book, PriceLevelBitset? bits, int from)
     {
         if (bits is not null) return bits.FindNext(from);
 
@@ -536,8 +551,8 @@ public sealed class OrderBook
         _completed.Clear();
         _bidBits?.Reset();
         _askBits?.Reset();
-        Array.Fill(_bids, (-1, -1));
-        Array.Fill(_asks, (-1, -1));
+        Array.Fill(_bids, new PriceLevel { Head = -1, Tail = -1 });
+        Array.Fill(_asks, new PriceLevel { Head = -1, Tail = -1 });
         _bidLevelCount = 0;
         _askLevelCount = 0;
         _bestAskIndex = -1;
@@ -550,6 +565,34 @@ public sealed class OrderBook
     public (int BidCount, int AskCount) GetDepths()
     {
         return (_bidLevelCount, _askLevelCount);
+    }
+
+    /// <summary>Copies the best prices of one side, best first, and returns how many there are.</summary>
+    public int CopyDepth(OrderSide side, Span<BookLevel> target)
+    {
+        var isBid = side == OrderSide.Buy;
+        var book = isBid ? _bids : _asks;
+        var bits = isBid ? _bidBits : _askBits;
+        var index = isBid ? _bestBidIndex : _bestAskIndex;
+        var count = 0;
+        while (index != -1 && count < target.Length)
+        {
+            target[count++] = new BookLevel(index + _minPrice, book[index].Quantity);
+            index = isBid ? PreviousLevel(book, bits, index - 1) : NextLevel(book, bits, index + 1);
+        }
+
+        return count;
+    }
+
+    private static int PreviousLevel(PriceLevel[] book, PriceLevelBitset? bits, int from)
+    {
+        if (bits is not null) return bits.FindPrevious(from);
+
+        for (var i = from; i >= 0; i--)
+            if (book[i].Head != -1)
+                return i;
+
+        return -1;
     }
 
     /// <summary>Returns the best Bid price currently in the order book (-1 if empty).</summary>

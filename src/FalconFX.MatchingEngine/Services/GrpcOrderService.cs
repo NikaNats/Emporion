@@ -242,7 +242,9 @@ public sealed class GrpcOrderService(
         {
             logger.LogInformation("Client disconnected stream.");
         }
-        catch (OperationCanceledException) when (stream.Token.IsCancellationRequested)
+        catch (OperationCanceledException) when (
+            stream.Token.IsCancellationRequested ||
+            context.CancellationToken.IsCancellationRequested) // the linked stream token follows a moment later
         {
             // Client went away, or the writer failed (surfaced below).
         }

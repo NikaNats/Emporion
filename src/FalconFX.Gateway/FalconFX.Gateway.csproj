@@ -19,6 +19,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\FalconFX.ServiceDefaults\FalconFX.ServiceDefaults.csproj" />
+		<ProjectReference Include="..\FalconFX.Protos\FalconFX.Protos.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>

@@ -33,6 +33,8 @@ builder.Services.AddSignalR()
 // 3. Register Background Worker (Redis Listener)
 builder.Services.AddSingleton<LatestPrices>();
 builder.Services.AddHostedService<RedisSubscriber>();
+builder.Services.AddSingleton<LatestBooks>();
+builder.Services.AddHostedService<BookSubscriber>();
 
 // 4. CORS Policy for Frontend / React / Web Clients
 // Never combine AllowCredentials() with a wildcard/reflected origin: that enables

@@ -80,21 +80,38 @@ public class KafkaIntegrationTests : IAsyncLifetime
 
         var orderRequest = SubmitOrderRequest.Parser.ParseFrom(consumeResult.Message.Value);
 
-        orderRequest.Id.Should().BeGreaterThan(0);
-        orderRequest.Price.Should().BeInRange(99, 101);
-        orderRequest.Side.Should().BeOneOf(1, 2); // 1 = Buy, 2 = Sell
-        orderRequest.Quantity.Should().Be(10);
-        orderRequest.Symbol.Should().Be("EURUSD");
-        consumeResult.Message.Key.Should().Be(KafkaPartitioning.GetSymbolKey("EURUSD"));
-
-        // Orders are handed over in batches of reused memory: each must still arrive as itself.
-        var ids = new HashSet<long> { orderRequest.Id };
+        // The participants trade all instruments, so the first message can belong to any of them.
+        var symbols = new[] { "EURUSD", "USDJPY", "BTCUSD" };
+        var ids = new HashSet<long>();
+        var partitions = new Dictionary<string, Partition>();
+        var cancels = 0;
         for (var i = 0; i < 5_000; i++)
         {
-            var next = consumer.Consume(TimeSpan.FromSeconds(10));
-            next.Should().NotBeNull();
-            next.Partition.Should().Be(consumeResult.Partition);
-            ids.Add(SubmitOrderRequest.Parser.ParseFrom(next.Message.Value).Id).Should().BeTrue();
+            var order = SubmitOrderRequest.Parser.ParseFrom(consumeResult.Message.Value);
+            order.Symbol.Should().BeOneOf(symbols);
+            consumeResult.Message.Key.Should().Be(KafkaPartitioning.GetSymbolKey(order.Symbol));
+            partitions.TryAdd(order.Symbol, consumeResult.Partition);
+            consumeResult.Partition.Should().Be(partitions[order.Symbol]);
+
+            if (order.Action == OrderAction.Cancel)
+            {
+                ids.Should().Contain(order.Id, "an order is always sent before its cancel");
+                cancels++;
+            }
+            else
+            {
+                // Orders are handed over in batches of reused memory: each must still arrive as itself.
+                ids.Add(order.Id).Should().BeTrue();
+                order.Side.Should().BeOneOf(1, 2); // 1 = Buy, 2 = Sell
+                order.Quantity.Should().BePositive();
+                order.AccountId.Should().BePositive();
+                if (order.OrderType != OrderType.Market) order.Price.Should().BePositive();
+            }
+
+            consumeResult = consumer.Consume(TimeSpan.FromSeconds(10));
+            consumeResult.Should().NotBeNull();
         }
+
+        cancels.Should().BePositive();
     }
 }

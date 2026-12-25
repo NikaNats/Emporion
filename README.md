@@ -36,7 +36,7 @@ flowchart LR
     end
 
     subgraph services[Microservices]
-        marketmaker[MarketMaker<br/><sub>.NET Worker<br/>Generates synthetic order flow</sub>]
+        marketmaker[MarketMaker<br/><sub>.NET Worker<br/>Simulated market makers and traders</sub>]
         engine[MatchingEngine<br/><sub>.NET gRPC/Kafka<br/>Zero-allocation OrderBook<br/>Snapshot + delivery watermark</sub>]
         processor[TradeProcessor<br/><sub>.NET Worker<br/>Persists trades & updates tickers</sub>]
         gateway[Gateway<br/><sub>ASP.NET Core<br/>SignalR fan-out</sub>]
@@ -63,8 +63,11 @@ flowchart LR
     processor -->|Bulk insert trades, then publish| postgres
     processor -->|Updates ticker after commit| redis
 
-    redis -->|Pub/Sub market_updates| gateway
-    gateway -->|SignalR ReceiveMarketUpdate| client
+    engine -->|Order book depth, 10 times a second| redis
+    kafka -->|Trades, so participants see their fills| marketmaker
+
+    redis -->|Pub/Sub market_updates, book_updates| gateway
+    gateway -->|SignalR ReceiveMarketUpdate, ReceiveOrderBook| client
 
     %% ASP.NET ASPIRE ORCHESTRATION
     apphost -->|Orchestrates| marketmaker
@@ -156,7 +159,7 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 - **PostgreSQL Binary COPY**: Batches are copied straight into the `Trades` table, without EF Core or a staging table. Each batch is encoded into one reused buffer and sent as a whole. After a crash a batch can hold trades that are already stored: the unique index then rejects it as a whole, and it is stored again through a staging table that skips the repeats. The unique index on (`LogId`, `TradeId`) is also the primary key, so there is no index on `Id`. At startup the service sends a few batches into temporary tables, so that the first trades find open connections and compiled code.
 - **Kafka Optimization**:
   - LZ4 compression for network efficiency.
-  - Trades are produced with `Acks.All` and idempotence; the synthetic MarketMaker feed uses leader acknowledgment.
+  - Orders and trades are produced with `Acks.All` and idempotence, so a repeated request cannot change their sequence: a cancel that overtook its order would miss it.
   - MarketMaker, the engine and gRPC intake share one producer (`NativeProducer`), which encodes messages in place and hands them over in batches.
   - A trade waits at most 1 ms for others before it is sent. Under load batches fill up sooner.
 - **Commit-Then-Publish**: Redis ticker updates are awaited and published only after the PostgreSQL transaction commits, so clients never see phantom ticks.
@@ -204,7 +207,7 @@ Medians of repeated runs, with the range in brackets. Measured 2026-12-24 and 20
 | **Whole system, sustained** | ~905,000 orders/sec (840,000–906,000) | 16,000,000 waiting orders through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, 7,112,632 trades stored |
 | **Whole system, short run** | ~724,000 orders/sec (680,000–777,000) | The same with 4,000,000 orders, right after the start; earlier versions of this table showed this value as sustained |
 | **Kafka to Kafka** | ~1,337,000 orders/sec (1,276,000–1,459,000) | The engine alone with the same orders, snapshots on |
-| **Order generator** (MarketMaker) | ~1,831,000 orders/sec (1,794,000–1,887,000) | Without its throttle, acknowledged by Kafka |
+| **Order generator** (MarketMaker) | ~1,831,000 orders/sec (1,794,000–1,887,000) | Without its throttle, acknowledged by Kafka. Measured with the former random generator; the simulated participants reach roughly two thirds of it |
 | **Order → DB Latency at ten times the load (p50/p99/p99.9)** | 6.8 / 10.7 / 37 ms | At 100,000 orders/sec with 500,000 resting orders. p99.9 varied between 13 and 134 ms with the disk |
 | **Order → DB Latency (p50/p99/p99.9)** | 4.8 / 6.6 / 11.4 ms | At 10,000 orders/sec, from creating the order to the trade's row in PostgreSQL; excludes the commit |
 | **gRPC, batches of 100** (`StreamOrderBatches`) | ~770,000 orders/sec (745,000–841,000) | 4,000,000 orders over 4 streams, each written to Kafka, executed and acknowledged; TLS, client on the same machine |
@@ -316,7 +319,7 @@ FalconFX/
 │   │   ├── Workers/RedisSubscriber.cs
 │   │   ├── Hubs/MarketHub.cs
 │   │   └── wwwroot/index.html
-│   ├── FalconFX.MarketMaker/       # Synthetic order producer
+│   ├── FalconFX.MarketMaker/       # Simulated market makers and traders
 │   ├── FalconFX.MatchingEngine/    # Core matching logic
 │   │   ├── EngineWorker.cs         # Dedicated-thread matching core
 │   │   ├── EngineOptions.cs        # Engine:* settings
@@ -345,17 +348,26 @@ FalconFX/
 
 ### Microservices Overview
 
-#### 1. **MarketMaker** (Order Generator)
-- Produces synthetic orders at high velocity with Snowflake IDs and symbol-based partition keys.
-- Tight price spread (99-101) ensures frequent matches.
+#### 1. **MarketMaker** (Simulated Participants)
+- Trades EURUSD, USDJPY and BTCUSD. Each has a hidden fair value that moves randomly and stands for news. Nobody sets the price: it results from these participants trading with each other (`SimulatedMarket`):
+
+  | Participant | Behaviour |
+  |---|---|
+  | 2 market makers | Quote five prices on both sides and earn the spread. When the price moves they cancel and replace quotes. When they have bought too much they lower their prices, and the reverse |
+  | Noise traders | Buy or sell at random, with market orders or with limit orders that they cancel after a while |
+  | Momentum traders | Follow the direction of recent trades |
+  | Informed traders | Know the fair value and take quotes that are out of date |
+- Reads the `trades` topic, so participants know the last price and their own fills. On shutdown it cancels all of its orders.
+- Uses Snowflake IDs and symbol-based partition keys.
 - Encodes orders in place and sends them in batches, almost without allocating.
 - Publishes to the `orders` Kafka topic.
-- Load is set by `MarketMaker:BatchSize` (100) and `MarketMaker:BatchIntervalMs` (10; 0 removes the throttle).
+- Load is set by `MarketMaker:BatchSize` (100) and `MarketMaker:BatchIntervalMs` (10; 0 removes the throttle), cancels included. `MarketMaker:Seed` makes the decisions repeatable, apart from when trades arrive.
 
 #### 2. **MatchingEngine** (Core Logic)
 - Consumes orders from Kafka (`orders`) and accepts bidirectional gRPC streams, order by order or in batches, with per-order acknowledgements (including O(1) cancels and Market/IOC execution types).
 - Implements price-time priority with O(1) BBO, self-trade prevention and per-instrument risk limits.
 - Publishes trades to `trades`, keyed by symbol, with sampled trace headers.
+- Publishes the ten best prices of both sides to Redis (`book_updates`) ten times a second. This is optional: without Redis, matching continues.
 - Maintains atomic snapshots, delivery-confirmed offset watermarks and coordinated shutdown.
 
 #### 3. **TradeProcessor** (Persistence Layer)
@@ -366,6 +378,7 @@ FalconFX/
 
 #### 4. **Gateway** (Real-time Delivery)
 - Sends the latest stored prices to every client that connects.
+- Passes the order books on to the browser, which shows bid, ask, spread and depth of every instrument.
 - Subscribes to Redis `market_updates` in order, coalesces by symbol and broadcasts to its own SignalR clients. Every instance receives every Redis message, so there is no SignalR backplane (it would deliver duplicates).
 - Uses an instance-scoped symbol pool (no cross-test static state).
 - Protects `/markethub` with JWT when `Auth:Authority` is configured; Development remains anonymous for local clients.
@@ -438,7 +451,8 @@ STATS: Processed: 300,000 | Risk Rejected: 0 | Book Rejected: 0 | Matches: 150,0
 LingerMs = 1,              // Batch window
 BatchSize = 1MB,           // Max batch size
 CompressionType = Lz4,     // Compression algorithm
-Acks = Leader              // Durability level
+Acks = All                 // Durability level
+EnableIdempotence = true   // Keeps orders and their cancels in sequence
 ```
 
 The engine's trade producer uses `Acks.All` with idempotence.
@@ -461,7 +475,7 @@ Kafka:SslCaLocation=...
 
 ### Per-Instrument Configuration
 
-Each instrument has its own book and risk policy (see `InstrumentCatalog`): EURUSD `[90..110]`, USDJPY `[10,000..15,000]`, BTCUSD scaled in $1 ticks `[50,000..150,000]`. Price ranges stay at or below 262,144 levels so the O(1) bitset remains active. New orders from Kafka or gRPC need a symbol, side 1 or 2 and a known order type; unknown symbols are rejected. Risk rejections are reported as `100 + RiskCheckResult`.
+Each instrument has its own book and risk policy (see `InstrumentCatalog`): EURUSD `[1..199]` in pips around 100 = 1.1000, USDJPY `[10,000..15,000]`, BTCUSD scaled in $1 ticks `[50,000..150,000]`. Price ranges stay at or below 262,144 levels so the O(1) bitset remains active. New orders from Kafka or gRPC need a symbol, side 1 or 2 and a known order type; unknown symbols are rejected. Risk rejections are reported as `100 + RiskCheckResult`. A market order trades at most `MaxPriceDeviation` away from the best price, and the rest is cancelled, so it cannot trade at any price in a thin book.
 
 ### Snapshot Durability
 
@@ -477,6 +491,8 @@ A snapshot is attempted every 5 seconds or 1,000,000 orders and is not written w
 | `Engine:MissingSnapshot=StartEmpty` | Continues after the last committed order. All resting orders are lost. AppHost uses this for local development. |
 
 Set the policy for one start and remove it afterwards.
+
+**Upgrading from the random order generator.** It never cancelled, so a saved book can hold hundreds of thousands of old EURUSD orders at 99 and 101, which keep the price between them. Stop the system and delete `orderbook.snapshot.bin` from the snapshot directory (by default next to the engine's binaries, such as `src/FalconFX.MatchingEngine/bin/Debug/net11.0`) once. Started with AppHost, the engine then begins with empty books.
 
 Rules the design depends on:
 
@@ -573,6 +589,8 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ Snapshot restore, quarantine and delivery waiting, consistent copies while the book changes; engine restart against a real broker
 - ✅ Cancel ownership, order validation, gRPC back-pressure and rate limiting, fail-closed Kafka security
 - ✅ No per-order allocation on the matching thread (stub producer)
+- ✅ Order book against a simple reference model: same trades, sequence, cancels and depth for random orders of all types
+- ✅ Simulated participants in the real order book: spread, depth, price discovery, inventories, no forgotten orders
 - ✅ Batched gRPC orders: one acknowledgement each and in order, none held back while a client is quiet
 - ✅ Native batch publishing against a real broker: order, delivery reports, full send queue, trace headers
 - ✅ Trace headers do not accumulate in reused messages
@@ -588,7 +606,7 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 | `orders_rejected_risk`, `orders_rejected_book`, `orders_cancelled_self_trade` | Orders that did not trade, by reason |
 | `tradeprocessor.trades.persisted`, `tradeprocessor.ticker.updates` | Trades stored in PostgreSQL and tickers sent to Redis |
 | `gateway.updates.received`, `gateway.updates.broadcasted` | Updates read from Redis and pushed to browsers |
-| `marketmaker.orders.produced` | Synthetic orders sent |
+| `marketmaker.orders.produced` | Orders and cancels sent by the simulated participants |
 
 ### Custom Activities
 

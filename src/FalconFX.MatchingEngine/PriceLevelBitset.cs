@@ -88,6 +88,22 @@ public sealed class PriceLevelBitset
         return (w << 6) + BitOperations.TrailingZeroCount(word);
     }
 
+    /// <summary>Highest set index that is at or below <paramref name="from" />, or -1.</summary>
+    public int FindPrevious(int from)
+    {
+        if (from < 0) return -1;
+
+        var w = from >> 6;
+        var word = _l0[w] & (ulong.MaxValue >> (63 - (from & 63)));
+        while (word == 0)
+        {
+            if (--w < 0) return -1;
+            word = _l0[w];
+        }
+
+        return (w << 6) + 63 - BitOperations.LeadingZeroCount(word);
+    }
+
     public void Reset()
     {
         Array.Clear(_l0);

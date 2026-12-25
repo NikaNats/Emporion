@@ -3,158 +3,155 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>FalconFX | Institutional Trader</title>
+    <title>FalconFX | Order book</title>
     <!-- We load the local script we downloaded earlier -->
     <script src="/lib/microsoft-signalr/signalr.min.js"></script>
     <style>
         :root {
             --bg: #0b0c10;
             --panel: #1f2833;
-            --text: #c5c6c7;
-            --green: #66fcf1;
-            --red: #ff0033;
+            --line: #33404f;
+            --text: #d5d9de;
+            --muted: #93a0ae;
+            --buy: #66fcf1;
+            --sell: #ff6b81;
         }
 
+        * { box-sizing: border-box; }
+
         body {
-            align-items: center;
-            background-color: var(--bg);
+            background: var(--bg);
             color: var(--text);
-            display: flex;
-            font-family: 'Segoe UI', monospace;
-            height: 100vh;
-            justify-content: center;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            font-variant-numeric: tabular-nums;
             margin: 0;
-            overflow: hidden;
+            padding: 24px 12px;
         }
 
         .terminal {
             background: var(--panel);
-            border: 1px solid #333;
             border-radius: 10px;
-            box-shadow: 0 0 50px rgba(0, 0, 0, 0.5);
-            padding: 40px;
-            width: 600px;
+            margin: 0 auto;
+            max-width: 560px;
+            padding: 24px;
         }
 
-        .header {
-            align-items: center;
-            border-bottom: 2px solid #333;
-            display: flex;
-            justify-content: space-between;
-            margin-bottom: 20px;
-            padding-bottom: 20px;
-        }
+        .header, .quote, .chart-caption { display: flex; justify-content: space-between; }
 
-        .status {
-            color: #666;
-            font-size: 12px;
-            letter-spacing: 2px;
-            text-transform: uppercase;
-        }
+        .header { align-items: center; margin-bottom: 16px; }
+
+        .status { color: var(--muted); font-size: 13px; }
 
         .live-indicator {
-            background-color: #333;
+            background: #596675;
             border-radius: 50%;
             display: inline-block;
-            height: 10px;
-            margin-right: 5px;
-            width: 10px;
+            height: 9px;
+            margin-right: 6px;
+            width: 9px;
         }
 
-        .live-indicator.active {
-            background-color: var(--green);
-            box-shadow: 0 0 10px var(--green);
+        .live-indicator.active { background: var(--buy); }
+
+        .tabs { border-bottom: 1px solid var(--line); display: flex; gap: 4px; }
+
+        .tabs button {
+            background: none;
+            border: 0;
+            border-bottom: 2px solid transparent;
+            color: var(--muted);
+            cursor: pointer;
+            font: inherit;
+            padding: 8px 14px;
         }
 
-        .market-row {
-            align-items: center;
-            display: flex;
-            font-size: 4rem;
-            font-weight: 900;
-            justify-content: space-between;
-        }
+        .tabs button[aria-selected="true"] { border-color: var(--buy); color: var(--text); }
 
-        .symbol {
-            color: #888;
-            font-size: 2rem;
-            letter-spacing: -1px;
-        }
+        .last { font-size: 2.6rem; font-weight: 700; margin: 16px 0 4px; }
 
-        /* Flash Animations */
+        .up { color: var(--buy); }
 
-        @keyframes flashGreen {
-            0% {
-                color: #fff;
-                text-shadow: 0 0 20px var(--green);
-            }
+        .down { color: var(--sell); }
 
-            100% { color: var(--green); }
-        }
+        .quote { color: var(--muted); font-size: 14px; margin-bottom: 12px; }
 
-        @keyframes flashRed {
-            0% {
-                color: #fff;
-                text-shadow: 0 0 20px var(--red);
-            }
+        .quote b { color: var(--text); font-weight: 600; }
 
-            100% { color: var(--red); }
-        }
+        svg { display: block; height: 70px; width: 100%; }
 
-        .up {
-            animation: flashGreen 0.2s ease-out;
-            color: var(--green);
-        }
+        polyline { fill: none; stroke: var(--text); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 
-        .down {
-            animation: flashRed 0.2s ease-out;
-            color: var(--red);
-        }
+        .chart-caption { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
 
-        .meta {
-            color: #555;
-            display: flex;
-            font-size: 0.9rem;
-            justify-content: space-between;
-            margin-top: 30px;
+        table { border-collapse: collapse; font-size: 14px; table-layout: fixed; width: 100%; }
+
+        th { color: var(--muted); font-size: 12px; font-weight: 400; padding: 4px 8px; }
+
+        th, td { text-align: right; }
+
+        th:first-child, td:first-child { text-align: left; }
+
+        td { height: 24px; padding: 0 8px; }
+
+        .asks td:first-child { color: var(--sell); }
+
+        .bids td:first-child { color: var(--buy); }
+
+        .spread td {
+            border-bottom: 1px solid var(--line);
+            border-top: 1px solid var(--line);
+            color: var(--muted);
+            font-size: 13px;
+            height: 30px;
         }
     </style>
 </head>
 <body>
 
-<div class="terminal">
+<main class="terminal">
     <div class="header">
-        <div>FALCON<span style="color: var(--green)">FX</span> L2 FEED</div>
-        <div class="status">
+        <strong>FALCON<span class="up">FX</span></strong>
+        <div class="status" role="status">
             <span id="indicator" class="live-indicator"></span><span id="connectionStatus">Disconnected</span>
         </div>
     </div>
 
-    <div class="market-row">
-        <div class="symbol">---</div>
-        <div id="priceDisplay">---.--</div>
+    <div class="tabs" id="tabs" role="tablist"></div>
+
+    <div class="last" id="last">–</div>
+    <div class="quote">
+        <span>Bid <b id="bid">–</b></span>
+        <span>Ask <b id="ask">–</b></span>
+        <span>Spread <b id="spread">–</b></span>
     </div>
 
-    <div class="meta">
-        <div>TICK INTERVAL: <span id="ping">0</span>ms</div>
-        <div>VOL: INST.</div>
-    </div>
-</div>
+    <svg id="chart" viewBox="0 0 300 70" preserveAspectRatio="none" role="img" aria-label="Middle price, last minute">
+        <polyline id="chartLine" points=""></polyline>
+    </svg>
+    <div class="chart-caption"><span>Middle price, last minute</span><span id="range"></span></div>
+
+    <table>
+        <thead><tr><th>Price</th><th>Quantity</th><th>Total</th></tr></thead>
+        <tbody class="asks" id="asks"></tbody>
+        <tbody class="spread"><tr><td colspan="3" id="middle">Waiting for the order book</td></tr></tbody>
+        <tbody class="bids" id="bids"></tbody>
+    </table>
+</main>
 
 <script>
-    // 1. Config
-    // The engine streams integer ticks. Each instrument has its own scale.
+    // Raw prices are integer ticks per instrument (see InstrumentCatalog in the engine).
     const INSTRUMENTS = {
         "EURUSD": { toPrice: raw => 1.1 + (raw - 100) * 0.0001, decimals: 4 }, // 100 = 1.1000
         "USDJPY": { toPrice: raw => raw / 100, decimals: 2 },
-        "BTCUSD": { toPrice: raw => raw, decimals: 2 }
+        "BTCUSD": { toPrice: raw => raw, decimals: 0 }
     };
-    const UNKNOWN_INSTRUMENT = { toPrice: raw => raw, decimals: 0 };
+    const UNKNOWN_INSTRUMENT = { toPrice: raw => raw, decimals: 1 };
+    const LEVELS = 10;
+    const CHART_MS = 60_000;
+    const STALE_MS = 3_000; // the engine repeats every book at least once a second
 
-// 2. Connection
-// 🔥 BEST PRACTICE: Relative URL. 
-// This works because index.html is served BY the Gateway.
-    // Anonymous dev mode works unchanged; a token is used only when one is supplied. It is
-    // never read from the page URL, which would leave it in history and server logs.
+    // Set localStorage "falconfx_token" when the Gateway requires authentication. The token is
+    // deliberately not read from the page URL, which ends up in history and server logs.
     const token = localStorage.getItem("falconfx_token");
 
     const connection = new signalR.HubConnectionBuilder()
@@ -162,77 +159,154 @@
         .withAutomaticReconnect()
         .build();
 
-// 3. UI Elements
-    const priceEl = document.getElementById("priceDisplay");
-    const symbolEl = document.querySelector(".symbol");
-    const statusEl = document.getElementById("connectionStatus");
-    const indicator = document.getElementById("indicator");
-    const pingEl = document.getElementById("ping");
+    const el = id => document.getElementById(id);
+    const markets = new Map(); // symbol -> { book, last, direction, history }
+    let selected = null;
 
-    // The first tick for a symbol has no previous value, so it must render neutral
-    // instead of being falsely colored green against an unrelated symbol's price.
-    const lastPrices = new Map();
-    let lastTime = Date.now();
+    function format(symbol, raw, extraDecimals = 0) {
+        const instrument = Object.hasOwn(INSTRUMENTS, symbol) ? INSTRUMENTS[symbol] : UNKNOWN_INSTRUMENT;
+        return instrument.toPrice(raw).toFixed(instrument.decimals + extraDecimals);
+    }
 
-    connection.on("ReceiveMarketUpdate",
-        (symbol, rawPrice) => {
-            // Tick arrival interval (not an exchange round-trip latency)
-            const now = Date.now();
-            pingEl.innerText = now - lastTime;
-            lastTime = now;
+    function marketOf(symbol) {
+        let market = markets.get(symbol);
+        if (market) return market;
 
-            // The backend is the source of truth for which symbol is streaming
-            symbolEl.innerText = symbol;
+        market = { book: null, last: null, direction: "", history: [] };
+        markets.set(symbol, market);
 
-            const instrument = Object.hasOwn(INSTRUMENTS, symbol)
-                ? INSTRUMENTS[symbol]
-                : UNKNOWN_INSTRUMENT;
-            const formattedPrice = instrument.toPrice(rawPrice).toFixed(instrument.decimals);
+        const tab = document.createElement("button");
+        tab.type = "button";
+        tab.role = "tab";
+        tab.textContent = symbol;
+        tab.addEventListener("click", () => select(symbol));
+        const next = [...el("tabs").children].find(other => other.textContent > symbol);
+        el("tabs").insertBefore(tab, next ?? null);
+        select(selected ?? symbol);
+        return market;
+    }
 
-            const previousPrice = lastPrices.get(symbol);
-            if (previousPrice === undefined) {
-                // First tick for this symbol: no direction yet.
-                priceEl.className = "";
-                priceEl.innerText = formattedPrice;
-            } else if (rawPrice > previousPrice) {
-                priceEl.className = "up";
-                priceEl.innerText = `▲ ${formattedPrice}`;
-            } else if (rawPrice < previousPrice) {
-                priceEl.className = "down";
-                priceEl.innerText = `▼ ${formattedPrice}`;
-            } else {
-                priceEl.className = "";
-                priceEl.innerText = formattedPrice;
-            }
+    function select(symbol) {
+        selected = symbol;
+        for (const tab of el("tabs").children) tab.ariaSelected = String(tab.textContent === symbol);
+        render();
+    }
 
-            lastPrices.set(symbol, rawPrice);
-        });
+    function updateLast(market, price) {
+        if (price < 0 || price === market.last) return;
+        if (market.last !== null) market.direction = price > market.last ? "up" : "down";
+        market.last = price;
+    }
 
-    connection.onreconnecting(() => {
-        statusEl.innerText = "Reconnecting...";
-        indicator.className = "live-indicator";
-        priceEl.style.color = "#333";
+    function renderSide(body, symbol, levels, largest, isAsk) {
+        while (body.rows.length < LEVELS) {
+            const row = body.insertRow();
+            for (let i = 0; i < 3; i++) row.insertCell();
+        }
+
+        let total = 0;
+        for (let i = 0; i < LEVELS; i++) {
+            // The best price of both sides is next to the spread.
+            const row = body.rows[isAsk ? LEVELS - 1 - i : i];
+            const level = levels[i];
+            total += level?.quantity ?? 0;
+            row.cells[0].textContent = level ? format(symbol, level.price) : "";
+            row.cells[1].textContent = level ? level.quantity.toLocaleString("en-US") : "";
+            row.cells[2].textContent = level ? total.toLocaleString("en-US") : "";
+            const width = level ? 100 * level.quantity / largest : 0;
+            const color = isAsk ? "rgba(255,107,129,.22)" : "rgba(102,252,241,.18)";
+            row.style.background = `linear-gradient(to left, ${color} ${width}%, transparent ${width}%)`;
+        }
+    }
+
+    function renderChart(symbol, history) {
+        const values = history.map(point => point.middle);
+        const low = Math.min(...values), high = Math.max(...values);
+        const end = history.at(-1)?.time ?? 0;
+        el("chartLine").setAttribute("points", history.map(point => {
+            const x = 300 - 300 * (end - point.time) / CHART_MS;
+            const y = high === low ? 35 : 65 - 60 * (point.middle - low) / (high - low);
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(" "));
+        el("range").textContent = values.length ? `${format(symbol, low, 1)} – ${format(symbol, high, 1)}` : "";
+    }
+
+    function render() {
+        const market = markets.get(selected);
+        if (!market) return;
+
+        el("last").textContent = market.last === null
+            ? "–"
+            : { up: "▲ ", down: "▼ " }[market.direction] ?? "";
+        if (market.last !== null) el("last").textContent += format(selected, market.last);
+        el("last").className = `last ${market.direction}`;
+
+        const bids = market.book?.bids ?? [], asks = market.book?.asks ?? [];
+        const largest = Math.max(1, ...bids.concat(asks).map(level => level.quantity));
+        renderSide(el("asks"), selected, asks, largest, true);
+        renderSide(el("bids"), selected, bids, largest, false);
+
+        const bid = bids[0]?.price, ask = asks[0]?.price;
+        const hasBoth = bid !== undefined && ask !== undefined;
+        const ticks = hasBoth ? ask - bid : 0;
+        el("bid").textContent = bid === undefined ? "–" : format(selected, bid);
+        el("ask").textContent = ask === undefined ? "–" : format(selected, ask);
+        el("spread").textContent = hasBoth ? `${ticks} ${ticks === 1 ? "tick" : "ticks"}` : "–";
+        el("middle").textContent = hasBoth
+            ? `Middle ${format(selected, (bid + ask) / 2, 1)}`
+            : market.book ? (bids.length + asks.length ? "One side of the book is empty" : "The book is empty") : "Waiting for the order book";
+        renderChart(selected, market.history);
+    }
+
+    // The last stored trade. The order book brings a newer price once the engine runs.
+    connection.on("ReceiveMarketUpdate", (symbol, rawPrice) => {
+        const market = marketOf(symbol);
+        if (market.book) return;
+        updateLast(market, rawPrice);
+        if (symbol === selected) render();
     });
 
-    connection.onreconnected(() => {
-        priceEl.style.color = "";
-        statusEl.innerText = "LIVE STREAM";
-        indicator.className = "live-indicator active";
+    connection.on("ReceiveOrderBook", book => {
+        const market = marketOf(book.symbol);
+        lastBookAt = Date.now();
+        market.book = book;
+        updateLast(market, book.lastPrice);
+        if (book.bids.length && book.asks.length) {
+            const time = Date.now();
+            market.history.push({ time, middle: (book.bids[0].price + book.asks[0].price) / 2 });
+            while (market.history[0].time < time - CHART_MS) market.history.shift();
+        }
+
+        if (book.symbol === selected) render();
     });
+
+    let isConnected = false;
+    let lastBookAt = 0;
+
+    function showStatus(text, connected) {
+        isConnected = connected;
+        const isLive = connected && Date.now() - lastBookAt < STALE_MS;
+        if (connected && !isLive) text = "Connected, no order books from the engine";
+        el("connectionStatus").textContent = text;
+        el("indicator").classList.toggle("active", isLive);
+        document.querySelector("table").style.opacity = isLive ? "" : "0.4"; // these prices are old
+    }
+
+    setInterval(() => { if (isConnected) showStatus("Live", true); }, 500);
+
+    connection.onreconnecting(() => showStatus("Reconnecting", false));
+    connection.onreconnected(() => showStatus("Live", true));
 
     // Automatic reconnect gives up after a few attempts; keep trying afterwards.
     connection.onclose(() => {
-        statusEl.innerText = "Disconnected";
-        indicator.className = "live-indicator";
+        showStatus("Disconnected", false);
         setTimeout(start, 5000);
     });
 
     async function start() {
         try {
             await connection.start();
-            priceEl.style.color = "";
-            statusEl.innerText = "LIVE STREAM";
-            indicator.className = "live-indicator active";
+            showStatus("Live", true);
         } catch (err) {
             console.error(err);
             setTimeout(start, 5000);
