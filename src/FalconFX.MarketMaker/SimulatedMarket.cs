@@ -35,6 +35,8 @@ internal sealed class SimulatedMarket
     private long _step;
     private double _drift;
 
+    private long _lastTradeId = -1;
+    private long _tradeLogId;
     private long _lastPrice;
     private long _lastTradeStep = long.MinValue / 2;
     private double _fastAverage;
@@ -86,8 +88,16 @@ internal sealed class SimulatedMarket
     }
 
     /// <summary>Takes note of a trade the engine has reported for this instrument.</summary>
+    /// <remarks>
+    ///     After a crash the engine repeats trades with the same IDs. All orders of an instrument are in
+    ///     one partition, so its trade IDs only grow and a repeat is easy to recognise.
+    /// </remarks>
     public void OnTrade(in TradeMessage trade)
     {
+        if (trade.LogId == _tradeLogId && trade.Id <= _lastTradeId) return;
+        _tradeLogId = trade.LogId;
+        _lastTradeId = trade.Id;
+
         if (_step - _lastTradeStep > LastPriceExpiry) _fastAverage = _slowAverage = trade.Price;
         _lastPrice = trade.Price;
         _lastTradeStep = _step;

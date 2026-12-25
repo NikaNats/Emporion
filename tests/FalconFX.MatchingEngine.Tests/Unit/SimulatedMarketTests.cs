@@ -18,6 +18,7 @@ public class SimulatedMarketTests
 
         private readonly PreTradeRiskChecker _risk;
         private readonly Queue<(long At, TradeMessage Trade)> _reports = new();
+        private readonly List<TradeMessage> _reported = [];
         private readonly Dictionary<long, long> _positions = [];
         private long _nextId;
         private long _submitted;
@@ -47,6 +48,12 @@ public class SimulatedMarketTests
             Report(_submitted);
         }
 
+        /// <summary>After a crash the engine repeats trades that were already published.</summary>
+        public void RepeatTrades(int count)
+        {
+            foreach (var trade in _reported.TakeLast(count).ToList()) Market.OnTrade(in trade);
+        }
+
         public void ReportEverything() => Report(long.MaxValue);
 
         private void Report(long until)
@@ -54,6 +61,7 @@ public class SimulatedMarketTests
             while (_reports.TryPeek(out var next) && next.At <= until)
             {
                 _reports.Dequeue();
+                _reported.Add(next.Trade);
                 Market.OnTrade(in next.Trade);
             }
         }
@@ -83,6 +91,7 @@ public class SimulatedMarketTests
             _positions[trade.MakerAccountId] = PositionOf(trade.MakerAccountId) - bought;
             _reports.Enqueue((_submitted + ReportDelay, new TradeMessage
             {
+                Id = Prices.Count,
                 Symbol = Instrument.Symbol, Price = trade.Price, Quantity = trade.Quantity,
                 MakerOrderId = trade.MakerOrderId, TakerOrderId = trade.TakerOrderId,
                 MakerAccountId = trade.MakerAccountId, TakerAccountId = trade.TakerAccountId
@@ -152,6 +161,22 @@ public class SimulatedMarketTests
 
         // At the limit the quotes of that side go, but those that still rest can be filled.
         highest.Should().BeLessThan(2 * MarketMakerAgent.MaxInventory);
+        foreach (var maker in exchange.Market.Makers)
+            maker.Inventory.Should().Be(exchange.PositionOf(maker.Account));
+    }
+
+    [Fact]
+    public void RepeatedTrades_ShouldNotCountTwice()
+    {
+        var exchange = new Exchange("EURUSD", seed: 7);
+        for (var step = 0; step < 20_000; step++)
+        {
+            exchange.Step();
+            if (step % 5_000 == 0) exchange.RepeatTrades(500);
+        }
+
+        exchange.ReportEverything();
+
         foreach (var maker in exchange.Market.Makers)
             maker.Inventory.Should().Be(exchange.PositionOf(maker.Account));
     }

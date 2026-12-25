@@ -148,6 +148,7 @@
     const UNKNOWN_INSTRUMENT = { toPrice: raw => raw, decimals: 1 };
     const LEVELS = 10;
     const CHART_MS = 60_000;
+    const STALE_MS = 3_000; // the engine repeats every book at least once a second
 
     // Set localStorage "falconfx_token" when the Gateway requires authentication. The token is
     // deliberately not read from the page URL, which ends up in history and server logs.
@@ -267,6 +268,7 @@
 
     connection.on("ReceiveOrderBook", book => {
         const market = marketOf(book.symbol);
+        lastBookAt = Date.now();
         market.book = book;
         updateLast(market, book.lastPrice);
         if (book.bids.length && book.asks.length) {
@@ -278,11 +280,19 @@
         if (book.symbol === selected) render();
     });
 
-    function showStatus(text, isLive) {
+    let isConnected = false;
+    let lastBookAt = 0;
+
+    function showStatus(text, connected) {
+        isConnected = connected;
+        const isLive = connected && Date.now() - lastBookAt < STALE_MS;
+        if (connected && !isLive) text = "Connected, no order books from the engine";
         el("connectionStatus").textContent = text;
         el("indicator").classList.toggle("active", isLive);
         document.querySelector("table").style.opacity = isLive ? "" : "0.4"; // these prices are old
     }
+
+    setInterval(() => { if (isConnected) showStatus("Live", true); }, 500);
 
     connection.onreconnecting(() => showStatus("Reconnecting", false));
     connection.onreconnected(() => showStatus("Live", true));

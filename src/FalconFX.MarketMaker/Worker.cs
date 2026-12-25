@@ -55,6 +55,7 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
         using var feed = new OrderFeed(producerConfig, SimulatedInstrument.All.Select(i => i.Symbol), _logger);
         var trades = new TradeFeed(_config, _logger);
         var tradesTask = trades.RunAsync(stoppingToken);
+        await trades.Started.ConfigureAwait(false);
 
         _logger.LogProducerStarted();
 

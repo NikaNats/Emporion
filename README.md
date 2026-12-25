@@ -492,6 +492,8 @@ A snapshot is attempted every 5 seconds or 1,000,000 orders and is not written w
 
 Set the policy for one start and remove it afterwards.
 
+**Upgrading from the random order generator.** It never cancelled, so a saved book can hold hundreds of thousands of old EURUSD orders at 99 and 101, which keep the price between them. Stop the system and delete `orderbook.snapshot.bin` from the snapshot directory (by default next to the engine's binaries, such as `src/FalconFX.MatchingEngine/bin/Debug/net11.0`) once. Started with AppHost, the engine then begins with empty books.
+
 Rules the design depends on:
 
 - A symbol lives in exactly one partition. **Do not add partitions to an `orders` topic that is in use**: symbols would move while old orders are still unread.

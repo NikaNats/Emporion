@@ -20,6 +20,11 @@ internal sealed class TradeFeed(IConfiguration config, ILogger logger)
             FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = true
         });
 
+    private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes when no later trade can be missed, or when trades cannot be read at all.</summary>
+    public Task Started => _started.Task;
+
     public bool TryRead(out TradeMessage trade) => _trades.Reader.TryRead(out trade);
 
     public async Task RunAsync(CancellationToken token)
@@ -38,6 +43,10 @@ internal sealed class TradeFeed(IConfiguration config, ILogger logger)
             // The participants then follow the fair value and renew their quotes from time to time.
             logger.LogTradeFeedStopped(ex.Message);
         }
+        finally
+        {
+            _started.TrySetResult();
+        }
     }
 
     private void Read(int partitions, CancellationToken token)
@@ -53,8 +62,12 @@ internal sealed class TradeFeed(IConfiguration config, ILogger logger)
             FetchWaitMaxMs = 10
         }.ApplyKafkaSecurity(config)).SetValueDeserializer(deserializer).Build();
 
+        // Offset.End would be looked up later, and trades until then would be missed.
         consumer.Assign(Enumerable.Range(0, partitions)
-            .Select(p => new TopicPartitionOffset(Topic, p, Offset.End)));
+            .Select(p => new TopicPartition(Topic, p))
+            .Select(p => new TopicPartitionOffset(p, consumer.QueryWatermarkOffsets(p, TimeSpan.FromSeconds(10)).High))
+            .ToList());
+        _started.TrySetResult();
         using var reader = new KafkaLogReader<TradeMessage>(consumer, deserializer, readHeaders: false);
         while (!token.IsCancellationRequested)
             try

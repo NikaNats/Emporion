@@ -123,6 +123,20 @@ public class OrderBookReferenceModelTests
             }
 
             reference.Orders.Should().NotBeEmpty();
+
+            // A restored book shows the same depth.
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream);
+            book.WriteSnapshot(writer);
+            writer.Flush();
+            stream.Position = 0;
+            var restored = new OrderBook(minPrice, maxPrice, poolSize: 5_000);
+            using var reader = new BinaryReader(stream);
+            restored.LoadSnapshot(reader);
+            var restoredLevels = new BookLevel[10];
+            foreach (var side in (OrderSide[])[OrderSide.Buy, OrderSide.Sell])
+                restoredLevels[..restored.CopyDepth(side, restoredLevels)].Should()
+                    .Equal(levels[..book.CopyDepth(side, levels)]);
         }
     }
 }
