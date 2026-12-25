@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 596 108" width="596" height="108" role="img" aria-label="Emporion">
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(0 4) scale(1)" d="M0 24L24 0H98L78 20H23V80H78L98 100H24L0 76Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(0 4) scale(1)" d="M38 33H90L100 43V57L90 67H38V56H69L75 50L69 44H38Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(132 18) scale(1)" d="M0 0H52L52 12H14V29H46V41H14V58H53V70H0Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(195 18) scale(1)" d="M0 18H13V25C16 20 21 17 29 17C36 17 41 20 44 26C48 20 54 17 62 17C74 17 81 25 81 38V70H67V40C67 33 64 29 58 29C51 29 47 34 47 42V70H34V40C34 33 31 29 25 29C18 29 14 34 14 42V70H0Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(288 18) scale(1)" d="M0 18H13V25C17 20 23 17 30 17C44 17 54 28 54 44S44 71 30 71C23 71 17 68 14 64V89H0Z M13 44C13 53 19 59 27 59S40 53 40 44S35 29 27 29S13 35 13 44Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(349 18) scale(1)" d="M0 44C0 28 12 17 27 17S54 28 54 44S42 71 27 71S0 60 0 44Z M14 44C14 53 19 59 27 59S40 53 40 44S35 29 27 29S14 35 14 44Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(413 18) scale(1)" d="M0 18H13V28C16 21 22 16 33 17V31C20 30 14 36 14 47V70H0Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(454 18) scale(1)" d="M0 18H14V70H0Z M0 -3H14V10H0Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(477 18) scale(1)" d="M0 44C0 28 12 17 27 17S54 28 54 44S42 71 27 71S0 60 0 44Z M14 44C14 53 19 59 27 59S40 53 40 44S35 29 27 29S14 35 14 44Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" transform="translate(541 18) scale(1)" d="M0 18H13V25C17 20 22 17 30 17C42 17 49 25 49 38V70H35V41C35 33 32 29 25 29S14 34 14 42V70H0Z"/>
+</svg>

@@ -1,4 +1,9 @@
-# Emporion 🚀
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/v2/B-Matching-Engine/horizontal-white.svg">
+    <img src="brand/v2/B-Matching-Engine/horizontal-black.svg" alt="Emporion" width="420">
+  </picture>
+</h1>
 
 [![.NET 11](https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![Aspire](https://img.shields.io/badge/Aspire-17.0-512BD4?logo=dotnet)](https://aspire.dev/)
