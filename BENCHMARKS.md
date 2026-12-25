@@ -1,12 +1,13 @@
 # 📊 FalconFX Performance Benchmark Report
 
-The [current results](#current-results-2026-12-24) come from a cloud container. Everything from [Laptop results](#laptop-results-2026-11-29) on was measured earlier on a much faster machine and older code. The two cannot be compared with each other.
+The [current results](#current-results-2026-12-25) come from a cloud container. Everything from [Laptop results](#laptop-results-2026-11-29) on was measured earlier on a much faster machine and older code. The two cannot be compared with each other.
 
-## Current results (2026-12-24)
+## Current results (2026-12-25)
 
 > **Environment:** cloud container, 4 vCPUs of an Intel Xeon at 2.10 GHz, 16 GB, Ubuntu 24.04 | .NET SDK 11.0.101, runtime 11.0.1  
 > **Shared by everything:** the broker, the database and the load generator run in the same container.  
-> One benchmark at a time, Release, medians with (min–max).
+> One benchmark at a time, Release, medians with (min–max).  
+> "Kafka to PostgreSQL", "From the match to PostgreSQL" and "End to end" were measured on 2026-12-25, everything else on 2026-12-24.
 
 ### Kafka to Kafka
 
@@ -55,6 +56,57 @@ The runs above use an engine and a broker that are already running (`--grpc http
 
 ### Kafka to PostgreSQL
 
+The real TradeProcessor service stores 2,000,000 trades that already wait in the `trades` topic. The rate is the row count divided by the time between the first and the last `InsertedAt`. PostgreSQL has AppHost's settings. **Before** is commit `1aa7afb`. Five runs per version, alternating; every run stored each trade exactly once. The script is not part of the repository.
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Trades / sec | 336,779 (325,228–350,193) | **398,718** (376,909–412,122) |
+| CPU time of the service, startup included | 5.1 s (5.0–5.7) | 5.6 s (5.0–6.4) |
+| Write-ahead log | 867 MB | 725 MB |
+
+**One index less.** PostgreSQL maintained four indexes for every trade, and parallel batches waited for each other at the last page of each. The primary key on `Id` was used by no query. Now the unique index on (`LogId`, `TradeId`), which rejects repeats, is the primary key as well. Existing tables are converted at startup without being rewritten, unless a foreign key or a view depends on the old key. Searching by `Id` alone now reads the whole table.
+
+The service uses slightly more CPU time because it warms up at startup.
+
+### From the match to PostgreSQL
+
+The real MatchingEngine and TradeProcessor services, tracing off. The latency is `InsertedAt` minus the time of the match and excludes the commit. Every second order trades. **Before** is commit `1aa7afb`. Five runs per version, alternating, each with freshly started services: first the burst, then the steady loads. The script is not part of the repository.
+
+| Load | | Before | After |
+| :--- | :--- | ---: | ---: |
+| 1,000 orders/s | p50 | 4.86 ms (4.49–6.68) | **2.08 ms** (1.98–2.13) |
+| | p95 | 7.06 ms (6.51–12.41) | 3.48 ms (2.57–3.94) |
+| | p99 | 9.00 ms (8.38–23.24) | 5.21 ms (4.10–5.89) |
+| About 10,000 orders/s | p50 | 3.91 ms (3.84–4.05) | **1.98 ms** (1.93–2.03) |
+| | p95 | 6.97 ms (6.70–7.25) | 3.88 ms (3.38–5.35) |
+| | p99 | 9.72 ms (7.94–10.17) | 6.43 ms (5.33–8.75) |
+| First burst of 50,000 orders | p50 | 62 ms (48–82) | 44 ms (40–48) |
+| | p95 | 97 ms (83–104) | 66 ms (59–78) |
+
+* **Trades wait at most 1 ms for others before they are sent**, instead of 5 ms (`linger.ms`). Under load batches fill up sooner anyway: the engine worked off 4,000,000 waiting orders at about 1.17 million per second with either value (two runs each). No waiting at all gave a p50 of 1.3 ms but a higher p95 in the only run made, so 1 ms is used.
+* **The TradeProcessor warms up.** At startup it copies a few batches into temporary tables, which are dropped again. This opens the four connections and gets the code compiled before the first trade arrives, and matters only for the first burst.
+
+### Kafka to PostgreSQL, the round before
+
+The real TradeProcessor service stores 2,000,000 trades that already wait in the `trades` topic. The rate is the row count divided by the time between the first and the last `InsertedAt`. **Before** is commit `e05146b`. Five runs per version, alternating; every run stored each trade exactly once. The script is not part of the repository.
+
+| Metric | Before | After, PostgreSQL defaults | After, with AppHost's settings |
+| :--- | ---: | ---: | ---: |
+| Trades / sec | 181,218 (174,327–187,005) | 214,500 (187,863–225,471) | **315,117** (294,166–322,350) |
+| CPU time of the service, startup included | 11.0 s (10.5–11.8) | 5.7 s (5.4–6.9) | 5.9 s (5.9–6.1) |
+| Peak memory (RSS) | 486 MB (485–491) | 490 MB (487–495) | 493 MB (486–493) |
+
+What made the difference:
+
+* **A batch is encoded into one buffer and sent as a whole.** Handing every value to the driver took almost half of the service's CPU time.
+* **PostgreSQL has room to work.** `wal_buffers=64MB` alone added about 18% in five alternating rounds, because parallel batches no longer wait for log space. With `max_wal_size=4GB` there are fewer checkpoints, after which whole pages are logged. `shared_buffers` is 512 MB; 1 GB was not faster. `wal_compression` brought nothing and is left off. Commits still wait for the disk.
+* **Connections take row IDs in blocks of 1,000** instead of meeting at the sequence for every row. With tuned settings this added about 11% in three rounds.
+* **Up to four batches are stored at once.** In two rounds each, two reached about 284,000 trades/s and four 376,000, against 347,000 for three (measured without the index described below). A fifth added nothing.
+
+**What is left: the index on the time.** `IX_Trades_Timestamp` cost about 15% of the rate in this round: without it the same setup stored 372,000 trades/s instead of 318,000 (medians of three). It is kept, because dropping it is a trade-off. On PostgreSQL 18 a search for a time range is as fast through the index on symbol and time (1.8 ms instead of 1.3 ms for 10,000 of 2,000,000 trades). "The newest 100 trades of all symbols" would take 160 ms instead of 0.1 ms and get slower as the table grows. Nothing in this repository runs that query.
+
+### Kafka to PostgreSQL, two rounds before
+
 The real TradeProcessor service stores 2,000,000 trades that already wait in the `trades` topic. The rate is the row count divided by the time between the first and the last `InsertedAt`. **Before** is commit `683c479`. Five runs per version, alternating; every run stored each trade exactly once. The script is not part of the repository.
 
 | Metric | Before | After |
@@ -69,9 +121,37 @@ What made the difference:
 * **Up to three full batches are stored at once.** In four alternating rounds one batch at a time reached 176,000 trades/s, two 193,000 and three 204,000. Four were slower than three in the only run made.
 * **The queue in front of the database is shorter**, 40,000 trades instead of 500,000. The Kafka client already buffers up to 500,000 messages.
 
-What is left is mostly PostgreSQL maintaining four indexes and writing its log. Under sustained load this remains the slowest stage: the engine can produce more than twice as many trades per second.
+What was left then was mostly PostgreSQL maintaining four indexes and writing its log.
 
 ### End to end (`--e2e`)
+
+50,000 orders (25,000 trades) through Kafka, engine, Kafka, TradeProcessor and PostgreSQL. Five runs per version, alternating, all trades persisted. **Before** is commit `1aa7afb`.
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Orders / sec | 98,248 (76,505–107,366) | 101,395 (91,103–109,872) |
+| Total time | 0.51 s (0.47–0.65) | 0.49 s (0.46–0.55) |
+| Trade → DB p50 | 103 ms (91–136) | 104 ms (81–127) |
+| Trade → DB p95 | 157 ms (120–233) | 121 ms (99–157) |
+| Trade → DB p99 | 162 ms (128–238) | 133 ms (101–160) |
+
+**No measurable change in throughput**: the ranges overlap. More than half of the time is the client sending the orders, in a process that has just started. Both versions are far above the earlier rounds below because the benchmark now checks for completion every 20 ms. It used to check every 200 ms, which added up to that much to a run of half a second. Do not compare the two.
+
+### End to end, the round before
+
+50,000 orders (25,000 trades) through Kafka, engine, Kafka, TradeProcessor and PostgreSQL. Five runs per version, alternating, all trades persisted. **Before** is commit `e05146b`.
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Orders / sec | 63,966 (53,131–73,108) | 71,342 (53,213–75,494) |
+| Total time | 0.78 s (0.68–0.94) | 0.70 s (0.66–0.94) |
+| Trade → DB p50 | 192 ms (108–208) | 134 ms (115–206) |
+| Trade → DB p95 | 239 ms (175–275) | 164 ms (143–294) |
+| Trade → DB p99 | 244 ms (181–286) | 168 ms (145–302) |
+
+The medians improved, but the ranges overlap: the burst is over before the services have warmed up.
+
+### End to end, earlier rounds
 
 50,000 orders (25,000 trades) through Kafka, engine, Kafka, TradeProcessor and PostgreSQL. Five runs per version, alternating, all trades persisted. **Before** is commit `683c479`.
 
