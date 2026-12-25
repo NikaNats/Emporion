@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Confluent.Kafka;
 
 namespace Emporion.MatchingEngine;
@@ -42,8 +43,19 @@ public sealed class DeliveryWatermarkTracker
             Offset = offset;
         }
 
+        /// <summary>
+        ///     Copies field by field. The window is mostly the same, and a processor waits when it reads
+        ///     in one piece what was just written in several.
+        /// </summary>
+        internal void Assign(in OrderAckTicket ticket)
+        {
+            Seq = ticket.Seq;
+            Offset = ticket.Offset;
+            if (!ReferenceEquals(Window, ticket.Window)) Window = ticket.Window;
+        }
+
         /// <summary>The order is processed and caused this many trades, some of which may be confirmed already.</summary>
-        public readonly void Seal(int trades = 0) => Window?.Seal(Seq, trades);
+        public readonly void Seal(int trades = 0) => Window?.Seal(Seq, Offset, trades);
 
         public readonly void MarkTradeDelivered(bool isError) => Window?.MarkTradeDelivered(Seq, isError);
     }
@@ -85,13 +97,24 @@ public sealed class DeliveryWatermarkTracker
         private TicketEntry[]?[] _chunks = new TicketEntry[4][];
 
         private readonly Stack<TicketEntry[]> _freeChunks = new();
+
+        /// <summary>
+        ///     What the consumer and the matching thread each write for every order. On the cache line of
+        ///     the fields around them, every write would take that line from all other threads.
+        /// </summary>
+        [StructLayout(LayoutKind.Explicit, Size = 384)]
+        private struct Positions
+        {
+            [FieldOffset(128)] public long Tail;
+            [FieldOffset(256)] public long LastSealedSeq;
+            [FieldOffset(264)] public long LastSealedOffset;
+        }
+
+        private Positions _positions = new() { LastSealedSeq = -1, LastSealedOffset = -1 };
         private long _head;
-        private long _tail;
         private long _contiguousOffset = -1;
         private long _snapshotCap = -1;
         private long _lastStoredNextOffset = -1;
-        private long _lastSealedSeq = -1;
-        private long _lastSealedOffset = -1;
 
         public long ContiguousOffset
         {
@@ -112,7 +135,7 @@ public sealed class DeliveryWatermarkTracker
                 lock (_lock)
                 {
                     Advance();
-                    return _tail != _head;
+                    return _positions.Tail != _head;
                 }
             }
         }
@@ -121,13 +144,13 @@ public sealed class DeliveryWatermarkTracker
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public OrderAckTicket Enqueue(long offset)
         {
-            var seq = _tail;
+            var seq = _positions.Tail;
             if ((seq & (ChunkSize - 1)) == 0) AddChunk(seq);
 
             ref var entry = ref Entry(seq);
             entry.Offset = offset;
             entry.Pending = TicketEntry.Unsealed;
-            Volatile.Write(ref _tail, seq + 1);
+            Volatile.Write(ref _positions.Tail, seq + 1);
             return new OrderAckTicket(this, seq, offset);
         }
 
@@ -174,25 +197,25 @@ public sealed class DeliveryWatermarkTracker
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void Seal(long seq, int trades)
+        public void Seal(long seq, long offset, int trades)
         {
-            ref var entry = ref Entry(seq);
-
             // Only the matching thread uses these two, and only with a single shard.
-            if (seq > _lastSealedSeq)
+            if (seq > _positions.LastSealedSeq)
             {
-                _lastSealedSeq = seq;
-                _lastSealedOffset = entry.Offset;
+                _positions.LastSealedSeq = seq;
+                _positions.LastSealedOffset = offset;
             }
 
             // Last, because the entry can be reused as soon as it is complete.
-            Interlocked.Add(ref entry.Pending, trades - TicketEntry.Unsealed);
+            ref var pending = ref Entry(seq).Pending;
+            if (trades == 0) Volatile.Write(ref pending, 0); // nobody else changes it without a trade
+            else Interlocked.Add(ref pending, trades - TicketEntry.Unsealed);
         }
 
         /// <summary>Moves the watermark over all completed orders. Needs the lock.</summary>
         private void Advance()
         {
-            var tail = Volatile.Read(ref _tail);
+            var tail = Volatile.Read(ref _positions.Tail);
             while (_head < tail)
             {
                 ref var entry = ref Entry(_head);
@@ -211,8 +234,8 @@ public sealed class DeliveryWatermarkTracker
         public bool TryCaptureBarrier(out long seq, out long offset)
         {
             // A restored partition with no new messages keeps its restored offset.
-            seq = _lastSealedSeq;
-            offset = seq >= 0 ? _lastSealedOffset : Volatile.Read(ref _snapshotCap);
+            seq = _positions.LastSealedSeq;
+            offset = seq >= 0 ? _positions.LastSealedOffset : Volatile.Read(ref _snapshotCap);
             return seq >= 0 || offset >= 0;
         }
 

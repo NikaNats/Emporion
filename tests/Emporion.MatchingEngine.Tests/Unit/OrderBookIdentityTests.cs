@@ -58,6 +58,29 @@ public class OrderBookIdentityTests
     }
 
     [Fact]
+    public void CompletedOrders_ShouldKnowExactlyTheLastOnes()
+    {
+        const int window = 1_000;
+        var completed = new CompletedOrders(window);
+
+        for (var id = 0; id < 10 * window; id++)
+        {
+            completed.Add(PrimitiveOrderMap.Hash(id, 1), id, 1);
+
+            // The generation before the current one is known completely, older ones not at all.
+            var oldest = Math.Max(0, (id / window - 1) * window);
+            foreach (var probe in new[] { id, oldest, (oldest + id) / 2 })
+                if (!completed.Contains(PrimitiveOrderMap.Hash(probe, 1), probe, 1))
+                    Assert.Fail($"{probe} is not known after {id}.");
+            foreach (var probe in new[] { id + 1, oldest - 1 })
+                if (completed.Contains(PrimitiveOrderMap.Hash(probe, 1), probe, 1))
+                    Assert.Fail($"{probe} is known after {id}.");
+            if (completed.Contains(PrimitiveOrderMap.Hash(id, 2), id, 2))
+                Assert.Fail($"{id} is known for an account that did not send it.");
+        }
+    }
+
+    [Fact]
     public void RestoredBook_ShouldForgetAtTheSameMomentAsTheOriginal()
     {
         // Otherwise replaying the log after a crash could accept an order the first run rejected.

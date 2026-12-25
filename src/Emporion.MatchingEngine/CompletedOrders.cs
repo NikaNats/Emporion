@@ -24,24 +24,26 @@ internal sealed class CompletedOrders
         public readonly OrderKey[] Orders = new OrderKey[window];
 
         /// <summary>
-        ///     Open-addressed index of <see cref="Orders" />. The low bits of an entry are the
-        ///     position + 1 (0 = empty) and the rest are hash bits, so most look-ups end here. Four
-        ///     bytes per entry keep the whole index in the CPU's own cache.
+        ///     Open-addressed index of <see cref="Orders" />: a byte of the hash per entry (0 = empty).
+        ///     Nearly every look-up is for an unknown order and ends here, and a single byte per entry
+        ///     keeps the indexes of all instruments in the CPU's own cache.
         /// </summary>
-        public readonly uint[] Index = new uint[capacity];
+        public readonly byte[] Tags = new byte[capacity];
+
+        /// <summary>Where the order of a tag is in <see cref="Orders" />.</summary>
+        public readonly int[] Positions = new int[capacity];
 
         public int Count;
 
         public void Clear()
         {
-            Array.Clear(Index);
+            Array.Clear(Tags);
             Count = 0;
         }
     }
 
     private readonly int _window;
     private readonly int _indexMask;
-    private readonly uint _positionMask;
     private Generation _current;
     private Generation _previous;
     private OrderKey[] _captured = [];
@@ -55,49 +57,50 @@ internal sealed class CompletedOrders
         _window = window;
         var capacity = (int)BitOperations.RoundUpToPowerOf2((uint)(window * 8L / 5 + 1));
         _indexMask = capacity - 1;
-        _positionMask = BitOperations.RoundUpToPowerOf2((uint)window + 1) - 1;
         _current = new Generation(window, capacity);
         _previous = new Generation(window, capacity);
     }
 
+    /// <summary>The upper bits, because the lower ones choose the position in the index.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Contains(long orderId, long accountId)
-    {
-        var hash = PrimitiveOrderMap.Hash(orderId, accountId);
-        var key = new OrderKey(orderId, accountId);
-        return Contains(_current, hash, in key) || Contains(_previous, hash, in key);
-    }
+    private static byte TagOf(int hash) => (byte)(((uint)hash >> 24) | 1);
+
+    /// <param name="hash"><see cref="PrimitiveOrderMap.Hash" /> of the other two.</param>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Contains(int hash, long orderId, long accountId)
+        => Contains(_current, hash, orderId, accountId) || Contains(_previous, hash, orderId, accountId);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool Contains(Generation generation, int hash, in OrderKey key)
+    private bool Contains(Generation generation, int hash, long orderId, long accountId)
     {
-        ref var entries = ref MemoryMarshal.GetArrayDataReference(generation.Index);
+        ref var tags = ref MemoryMarshal.GetArrayDataReference(generation.Tags);
+        var wanted = TagOf(hash);
         for (var i = hash & _indexMask;; i = (i + 1) & _indexMask)
         {
-            var entry = Unsafe.Add(ref entries, i);
-            if (entry == 0) return false;
-            if (((entry ^ (uint)hash) & ~_positionMask) == 0 &&
-                generation.Orders[(int)(entry & _positionMask) - 1] == key)
+            var tag = Unsafe.Add(ref tags, i);
+            if (tag == 0) return false;
+            if (tag == wanted && generation.Orders[generation.Positions[i]] == new OrderKey(orderId, accountId))
                 return true;
         }
     }
 
     /// <summary>The order must not be known yet.</summary>
+    /// <param name="hash"><see cref="PrimitiveOrderMap.Hash" /> of the other two.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Add(long orderId, long accountId)
+    public void Add(int hash, long orderId, long accountId)
     {
         if (_window == 0) return;
 
         var current = _current;
         if (current.Count == _window) current = StartGeneration();
 
-        var hash = PrimitiveOrderMap.Hash(orderId, accountId);
-        ref var entries = ref MemoryMarshal.GetArrayDataReference(current.Index);
+        ref var tags = ref MemoryMarshal.GetArrayDataReference(current.Tags);
         var i = hash & _indexMask;
-        while (Unsafe.Add(ref entries, i) != 0) i = (i + 1) & _indexMask;
+        while (Unsafe.Add(ref tags, i) != 0) i = (i + 1) & _indexMask;
 
-        current.Orders[current.Count] = new OrderKey(orderId, accountId);
-        Unsafe.Add(ref entries, i) = ((uint)hash & ~_positionMask) | (uint)++current.Count;
+        Unsafe.Add(ref tags, i) = TagOf(hash);
+        current.Positions[i] = current.Count;
+        current.Orders[current.Count++] = new OrderKey(orderId, accountId);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

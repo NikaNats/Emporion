@@ -28,9 +28,12 @@ public sealed class EngineWorker : BackgroundService
     /// <summary>While busy, the snapshot clock is only read once per this many orders.</summary>
     private const int SnapshotClockCheckMask = 255;
 
+    /// <summary>Given to the order book, whose trades get their time in <see cref="PublishTrade" />.</summary>
+    private const long TimestampOnTrade = -1;
+
     private static readonly TimeSpan SnapshotDeliveryTimeout = TimeSpan.FromSeconds(10);
 
-    private readonly record struct InstrumentConfig(
+    private sealed record InstrumentConfig(
         OrderBook Book,
         PreTradeRiskChecker RiskChecker,
         TradeRoute Route,
@@ -44,33 +47,27 @@ public sealed class EngineWorker : BackgroundService
             Index = index;
             Queue = new OrderQueue(queueCapacity);
             Trades = engine._tradePublisher.CreateWriter();
-
-            // Created once per shard: a lambda at the call site would allocate for every order.
-            OnTrade = trade => engine.PublishTrade(this, in trade);
-            OnSelfTradeCancel = orderId =>
-            {
-                SelfTradeCancels++;
-                (CurrentSelfTradeCancels ??= []).Add(orderId);
-            };
         }
 
         public readonly int Index;
         public readonly OrderQueue Queue;
         public readonly Dictionary<string, InstrumentConfig> Instruments = [with(StringComparer.Ordinal)];
+
+        /// <summary>The same instruments again, to find one by the instance of its symbol.</summary>
+        public InstrumentConfig[] InstrumentList = [];
+
         public readonly ITradeWriter Trades;
         public readonly TaskCompletionSource Completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly Stopwatch SnapshotClock = Stopwatch.StartNew();
-        public readonly TradeCallback OnTrade;
-        public readonly Action<long> OnSelfTradeCancel;
 
-        // Context of the order currently being matched, read by OnTrade.
+        // Context of the order currently being matched, read by PublishTrade.
         public Activity? CurrentActivity;
-        public string? CurrentSymbol;
-        public InstrumentConfig CurrentInstrument;
+        public InstrumentConfig? CurrentInstrument;
         public DeliveryWatermarkTracker.OrderAckTicket CurrentTicket;
         public int CurrentFills;
         public long CurrentFilledQuantity;
+        public long CurrentTimestamp;
         public List<long>? CurrentSelfTradeCancels;
 
         /// <summary>Set by whoever wants to see the books, answered by the matching thread.</summary>
@@ -83,6 +80,17 @@ public sealed class EngineWorker : BackgroundService
         public long TradesMatched;
         public long SelfTradeCancels;
         public long EnvelopesSinceSnapshot;
+    }
+
+    private readonly struct MatchHandler(EngineWorker engine, MatchingShard shard) : IMatchHandler
+    {
+        public void OnTrade(in Trade trade) => engine.PublishTrade(shard, in trade);
+
+        public void OnSelfTradeCancel(long orderId)
+        {
+            shard.SelfTradeCancels++;
+            (shard.CurrentSelfTradeCancels ??= []).Add(orderId);
+        }
     }
 
     /// <summary>The state a snapshot will contain, while the orders are still being copied.</summary>
@@ -188,6 +196,8 @@ public sealed class EngineWorker : BackgroundService
                     KafkaPartitioning.GetSymbolKey(definition.Symbol), Encoding.UTF8.GetBytes(definition.Symbol)),
                 definition);
         }
+
+        foreach (var shard in _shards) shard.InstrumentList = [.. shard.Instruments.Values];
 
         _snapshotStore = new SnapshotStore(_options.SnapshotDirectory);
         if (_enableSnapshot)
@@ -405,7 +415,7 @@ public sealed class EngineWorker : BackgroundService
     private static bool CancelOrder(long orderId, long accountId, string? symbol, MatchingShard shard)
     {
         if (symbol is not null)
-            return shard.Instruments.TryGetValue(symbol, out var instrument)
+            return FindInstrument(symbol, shard) is { } instrument
                    && instrument.Book.CancelOrder(orderId, accountId);
 
         foreach (var (_, candidate) in shard.Instruments)
@@ -668,9 +678,7 @@ public sealed class EngineWorker : BackgroundService
     {
         shard.OrdersProcessed++;
 
-        // Symbols of logged orders are shared strings, so a run of one instrument needs no look-up.
-        if ((shard.CurrentSymbol is null || !ReferenceEquals(queued.Symbol, shard.CurrentSymbol)) &&
-            !SelectInstrument(queued.Symbol, shard))
+        if (FindInstrument(queued.Symbol, shard) is not { } instrument)
         {
             shard.OrdersRejectedByBook++;
             if (queued.WantsAck)
@@ -679,7 +687,6 @@ public sealed class EngineWorker : BackgroundService
             return;
         }
 
-        ref readonly var instrument = ref shard.CurrentInstrument;
         var order = queued.ToOrder();
         var referencePrice = ResolveReferencePrice(in order, instrument.Book);
         var riskStatus = instrument.RiskChecker.ValidateOrder(in order, referencePrice);
@@ -695,13 +702,15 @@ public sealed class EngineWorker : BackgroundService
         if (order.ExecutionType == OrderExecutionType.Market)
             order = LimitMarketOrder(in order, referencePrice, instrument.Definition);
 
-        shard.CurrentActivity = activity;
-        shard.CurrentTicket = ticket;
+        if (shard.CurrentInstrument != instrument) shard.CurrentInstrument = instrument;
+        // References are only written when they change, which saves the garbage collector's bookkeeping.
+        if (shard.CurrentActivity != activity) shard.CurrentActivity = activity;
+        if (shard.CurrentSelfTradeCancels is not null) shard.CurrentSelfTradeCancels = null;
+        shard.CurrentTicket.Assign(in ticket);
         shard.CurrentFilledQuantity = 0;
-        shard.CurrentSelfTradeCancels = null;
 
-        var result = instrument.Book.ProcessOrder(
-            order, shard.OnTrade, DateTime.UtcNow.Ticks, shard.OnSelfTradeCancel);
+        var handler = new MatchHandler(this, shard);
+        var result = instrument.Book.ProcessOrder(in order, TimestampOnTrade, ref handler);
 
         var accepted = result is OrderResult.Success or OrderResult.PartiallyFilled_PoolExhausted;
         if (!accepted) shard.OrdersRejectedByBook++;
@@ -734,14 +743,15 @@ public sealed class EngineWorker : BackgroundService
             OrderExecutionType.ImmediateOrCancel);
     }
 
-    private static bool SelectInstrument(string? symbol, MatchingShard shard)
+    private static InstrumentConfig? FindInstrument(string? symbol, MatchingShard shard)
     {
-        if (string.IsNullOrWhiteSpace(symbol)) symbol = InstrumentCatalog.DefaultSymbol;
-        if (!shard.Instruments.TryGetValue(symbol, out var instrument)) return false;
+        // Symbols of logged orders are the catalog's own strings, so this needs no hashing.
+        foreach (var instrument in shard.InstrumentList)
+            if (ReferenceEquals(instrument.Definition.Symbol, symbol))
+                return instrument;
 
-        shard.CurrentSymbol = symbol;
-        shard.CurrentInstrument = instrument;
-        return true;
+        return shard.Instruments.GetValueOrDefault(
+            string.IsNullOrWhiteSpace(symbol) ? InstrumentCatalog.DefaultSymbol : symbol);
     }
 
     private void PublishTrade(MatchingShard shard, in Trade trade)
@@ -750,6 +760,10 @@ public sealed class EngineWorker : BackgroundService
         shard.CurrentFilledQuantity += trade.Quantity;
         ref readonly var ticket = ref shard.CurrentTicket;
         var fill = shard.CurrentFills++;
+        var instrument = shard.CurrentInstrument!;
+
+        // Most orders do not trade, so the clock is only read here. All fills of an order share the time.
+        if (fill == 0) shard.CurrentTimestamp = DateTime.UtcNow.Ticks;
 
         // An order from the log always produces the same trade IDs, however often a crash makes the
         // engine process it again. That is what lets consumers drop the repeats.
@@ -766,10 +780,10 @@ public sealed class EngineWorker : BackgroundService
             TakerOrderId = trade.TakerOrderId,
             Price = trade.Price,
             Quantity = trade.Quantity,
-            Symbol = shard.CurrentSymbol!,
-            Timestamp = trade.Timestamp
+            Symbol = instrument.Definition.Symbol,
+            Timestamp = shard.CurrentTimestamp
         };
-        shard.Trades.Write(in message, shard.CurrentInstrument.Route, in ticket, shard.CurrentActivity);
+        shard.Trades.Write(in message, instrument.Route, in ticket, shard.CurrentActivity);
     }
 
     private void SnapshotIfDue(MatchingShard shard)

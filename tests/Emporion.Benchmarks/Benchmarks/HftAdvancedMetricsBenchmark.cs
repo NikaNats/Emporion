@@ -45,7 +45,11 @@ public static class HftAdvancedMetricsBenchmark
         Console.WriteLine("\n=======================================================================");
         Console.WriteLine(" 2. TICK-TO-TRADE LATENCY & PERCENTILE ANALYSIS (1,000,000 Orders)");
         Console.WriteLine("=======================================================================");
-        BenchmarkTickToTradePipeline();
+        // The first run gets the matching loop compiled with all optimizations, which happens in the
+        // background. Otherwise a third of the result shows how fast the code was before that.
+        BenchmarkTickToTradePipeline(report: false);
+        Thread.Sleep(500);
+        BenchmarkTickToTradePipeline(report: true);
 
         await Task.CompletedTask;
     }
@@ -87,7 +91,7 @@ public static class HftAdvancedMetricsBenchmark
         Console.WriteLine("Risk Check Result Status:  0-Allocation Stack Execution PASS");
     }
 
-    private static void BenchmarkTickToTradePipeline()
+    private static void BenchmarkTickToTradePipeline(bool report)
     {
         var orderBook = new OrderBook(poolSize: SampleCount + 1000);
         var riskChecker = new PreTradeRiskChecker(10_000, 10_000_000, 20);
@@ -136,6 +140,8 @@ public static class HftAdvancedMetricsBenchmark
 
             latenciesNs[batch] = elapsedSeconds * 1_000_000_000.0 / OpsPerSample;
         }
+
+        if (!report) return;
 
         Array.Sort(latenciesNs);
 

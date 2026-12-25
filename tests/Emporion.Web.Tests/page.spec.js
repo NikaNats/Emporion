@@ -173,7 +173,9 @@ test.describe("Freshness", () => {
         await expect(status(page)).toHaveText("Connected");
         await send(page, book("EURUSD", 1), 40);
         await expect(status(page)).toHaveText("Live");
-        await expect(page.locator("#latency")).toHaveText(/Latency (4|5|6|7|8|9)\d ms/);
+        // The book is 40 ms old when it is sent, and a busy machine takes its time to show it. With the
+        // wrong clock the hour would make it 0 or millions.
+        await expect(page.locator("#latency")).toHaveText(/Latency ([4-9]\d|\d{3}) ms/);
     });
 });
 
