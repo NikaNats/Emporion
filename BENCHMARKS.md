@@ -1,4 +1,4 @@
-# 📊 FalconFX Performance Benchmark Report
+# 📊 Emporion Performance Benchmark Report
 
 The [current results](#current-results-2026-12-25) come from a cloud container. Everything from [Laptop results](#laptop-results-2026-11-29) on was measured earlier on a much faster machine and older code. The two cannot be compared with each other.
 
@@ -559,7 +559,7 @@ The 88 B is allocated per batch, not per order: it is the same at 10,000 and 100
 ```text
 | Method                            | Mean     | Ratio | Gen0     | Gen1     | Gen2     | Allocated |
 |---------------------------------- |---------:|------:|---------:|---------:|---------:|----------:|
-| FalconFX_StructPool_RentAndReturn | 175.9 us |  1.00 |        - |        - |        - |         - |
+| Emporion_StructPool_RentAndReturn | 175.9 us |  1.00 |        - |        - |        - |         - |
 | Traditional_Heap_Allocations      | 990.9 us |  5.64 | 201.1719 | 187.5000 | 187.5000 | 4000173 B |
 ```
 
@@ -572,7 +572,7 @@ The pool is about **5.6x faster** and allocates nothing, while the heap version 
 ```text
 | Method                | Mean     | Ratio | Allocated |
 |---------------------- |---------:|------:|----------:|
-| FalconFX_XorShift64   | 1.630 ns |  1.00 |         - |
+| Emporion_XorShift64   | 1.630 ns |  1.00 |         - |
 | Standard_RandomShared | 1.791 ns |  1.10 |         - |
 ```
 
@@ -587,7 +587,7 @@ Parsing a Redis message such as `EURUSD:10550` from UTF-8 bytes with a symbol po
 ```text
 | Method                         | Mean     | Ratio | Gen0   | Allocated |
 |------------------------------- |---------:|------:|-------:|----------:|
-| FalconFX_ZeroAlloc_SpanParsing | 18.68 ns |  1.00 |      - |         - |
+| Emporion_ZeroAlloc_SpanParsing | 18.68 ns |  1.00 |      - |         - |
 | Standard_StringSplit           | 28.37 ns |  1.52 | 0.0089 |     112 B |
 ```
 
@@ -649,10 +649,10 @@ Earlier versions of this file reported 68.5 M orders/s tick-to-trade, 61.3 M ord
 
 ```bash
 # Level 0: tick-to-trade, risk check, percentiles (no infrastructure needed)
-dotnet run -c Release --project tests/FalconFX.Benchmarks -- --hft
+dotnet run -c Release --project tests/Emporion.Benchmarks -- --hft
 
 # Level 2: internal Protobuf + Channels pipeline
-dotnet run -c Release --project tests/FalconFX.Benchmarks -- --real
+dotnet run -c Release --project tests/Emporion.Benchmarks -- --real
 
 # Level 3: full Aspire stack, Kafka + MatchingEngine + TradeProcessor + PostgreSQL
 # (requires Docker; boots and tears down the AppHost in process).
@@ -660,15 +660,15 @@ dotnet run -c Release --project tests/FalconFX.Benchmarks -- --real
 # Kafka/PostgreSQL without data volumes (TRUNCATE never touches developer data), and
 # MatchingEngine disables on-disk snapshots so a stale snapshot cannot seek past the
 # fresh offsets of the next run.
-dotnet run -c Release --project tests/FalconFX.Benchmarks -- --e2e
+dotnet run -c Release --project tests/Emporion.Benchmarks -- --e2e
 
 # Orders through gRPC, throughput and round trip (requires Docker). Add the address of a running
 # engine to measure that one instead of starting the whole system. Its rate limit must be off, as
 # with BENCHMARK_MODE=true.
-dotnet run -c Release --project tests/FalconFX.Benchmarks -- --grpc
+dotnet run -c Release --project tests/Emporion.Benchmarks -- --grpc
 
 # Level 1: BenchmarkDotNet micro-benchmarks. Answer 4 at the menu.
-dotnet run -c Release --project tests/FalconFX.Benchmarks -- --filter '*'
+dotnet run -c Release --project tests/Emporion.Benchmarks -- --filter '*'
 ```
 
 > Never compare runs taken while other workloads (games, Docker builds, test suites, browsers) are active: CPU contention moves the tail percentiles far more than the median. Always report the machine, the .NET version and the benchmark commit alongside the numbers, and repeat each run.
