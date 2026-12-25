@@ -7,9 +7,45 @@ The [current results](#current-results-2026-12-25) come from a cloud container. 
 > **Environment:** cloud container, 4 vCPUs of an Intel Xeon at 2.10 GHz, 16 GB, Ubuntu 24.04 | .NET SDK 11.0.101, runtime 11.0.1  
 > **Shared by everything:** the broker, the database and the load generator run in the same container.  
 > One benchmark at a time, Release, medians with (min–max).  
-> "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
+> The latest round, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
 
-### All services, latest round
+### Latest round: a smaller index on the time
+
+**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, the round before".
+
+| | Metric | Before | After |
+| :--- | :--- | ---: | ---: |
+| **Whole system** | Orders / sec | 646,342 (526,206–694,673) | **704,351** (565,112–763,238) |
+| TradeProcessor, Kafka to PostgreSQL | Trades / sec | 387,402 (382,489–422,966) | **459,992** (396,392–472,314) |
+| | Write-ahead log | 725 MB | **581 MB** |
+| | CPU time, startup included | 5.3 s (5.0–6.2) | 5.5 s (5.1–6.2) |
+| | Peak memory | 337 MB (334–340) | 333 MB (332–341) |
+| Index on the time, 2,000,000 trades | Size | 43 MB | **48 KB** |
+| Order → DB at 10,000 orders/s | p50 | 5.15 ms (4.64–5.31) | 5.01 ms (4.72–5.18) |
+| | p95 | 7.40 ms (6.45–8.27) | 6.95 ms (6.78–7.71) |
+| | p99 | 10.83 ms (10.10–14.68) | 11.56 ms (10.45–11.92) |
+| Trade → DB at 10,000 orders/s | p50 | 2.56 ms (2.26–2.67) | 2.49 ms (2.32–2.59) |
+| | p99 | 6.43 ms (6.18–8.00) | 6.45 ms (5.57–7.32) |
+| TradeProcessor at 10,000 orders/s | CPU, % of a core | 15.6 (13.5–16.8) | 15.2 (14.2–16.7) |
+| | Memory (RSS) | 165 MB (161–169) | 161 MB (159–170) |
+
+The machine's speed changed between runs, which is why the ranges of the whole system overlap. Within each pair of neighbouring runs the new version was between 1% slower and 19% faster, 9% faster in the median.
+
+PostgreSQL wrote three B-tree indexes for every trade. Trades arrive almost in time order, so a block range index (BRIN) on `Timestamp` does the work of one of them: it stores the lowest and highest time of every 32 pages.
+
+| Query on 2,000,000 trades of one symbol, warm cache | B-tree | BRIN |
+| :--- | ---: | ---: |
+| Count a time range of 20,000 trades | 1.7 ms | 1.7 ms |
+| Newest 50 trades of all symbols | 0.2 ms | **144 ms** |
+| Newest 50 of all symbols, limited to the last 1% of the time | 0.3 ms | 5.9 ms |
+
+**The trade-off:** a BRIN index cannot sort, so the newest trades of all symbols without a time limit need the whole table, and this gets slower as the table grows. Nothing in this repository runs that query. Searches for one symbol use the index on symbol and time as before.
+
+What did not help, in one to three runs each: turning off index deduplication, the "C" collation for symbols, no row IDs, `now()` instead of `clock_timestamp()`, batches of 20,000 or 30,000 trades, and three or six batches at once instead of four.
+
+**What is left: the index on symbol and time.** Without it as well the whole system reached 791,000 orders/s (769,000–852,000, three runs), against 721,000 (681,000–732,000) in the neighbouring runs. Then every search by symbol reads the whole table, so it is kept.
+
+### All services, the round before
 
 **Before** is commit `12ffb14`. Five runs per version, alternating. The scripts are not part of the repository.
 
@@ -155,7 +191,7 @@ What made the difference:
 * **Connections take row IDs in blocks of 1,000** instead of meeting at the sequence for every row. With tuned settings this added about 11% in three rounds.
 * **Up to four batches are stored at once.** In two rounds each, two reached about 284,000 trades/s and four 376,000, against 347,000 for three (measured without the index described below). A fifth added nothing.
 
-**What is left: the index on the time.** `IX_Trades_Timestamp` cost about 15% of the rate in this round: without it the same setup stored 372,000 trades/s instead of 318,000 (medians of three). It is kept, because dropping it is a trade-off. On PostgreSQL 18 a search for a time range is as fast through the index on symbol and time (1.8 ms instead of 1.3 ms for 10,000 of 2,000,000 trades). "The newest 100 trades of all symbols" would take 160 ms instead of 0.1 ms and get slower as the table grows. Nothing in this repository runs that query.
+**The index on the time, replaced since.** `IX_Trades_Timestamp` cost about 15% of the rate in this round: without it the same setup stored 372,000 trades/s instead of 318,000 (medians of three). It was kept then, because dropping it is a trade-off. On PostgreSQL 18 a search for a time range is as fast through the index on symbol and time (1.8 ms instead of 1.3 ms for 10,000 of 2,000,000 trades). "The newest 100 trades of all symbols" would take 160 ms instead of 0.1 ms and get slower as the table grows. Nothing in this repository runs that query.
 
 ### Kafka to PostgreSQL, two rounds before
 
@@ -177,14 +213,14 @@ What was left then was mostly PostgreSQL maintaining four indexes and writing it
 
 ### End to end (`--e2e`)
 
-50,000 orders (25,000 trades) through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, all of which have just started. Ten runs per version, alternating, all trades persisted. **Before** is commit `12ffb14`.
+50,000 orders (25,000 trades) through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, all of which have just started. Five runs per version, alternating, all trades persisted. **Before** is commit `4abb03e`.
 
 | Metric | Before | After |
 | :--- | ---: | ---: |
-| Orders / sec | 89,072 (61,217–104,265) | 89,749 (65,386–104,645) |
-| Trade → DB p50 | 111 ms (85–171) | 101 ms (84–195) |
-| Trade → DB p95 | 139 ms (117–255) | 137 ms (96–232) |
-| Trade → DB p99 | 151 ms (123–257) | 140 ms (112–237) |
+| Orders / sec | 94,103 (88,855–105,265) | 100,188 (71,966–113,875) |
+| Trade → DB p50 | 87 ms (81–121) | 116 ms (95–166) |
+| Trade → DB p95 | 141 ms (92–190) | 134 ms (119–238) |
+| Trade → DB p99 | 143 ms (96–191) | 140 ms (120–242) |
 
 **No measurable change.** This test mostly shows how fast freshly started processes get going, and its results scatter widely.
 
