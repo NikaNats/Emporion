@@ -3,10 +3,10 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Confluent.Kafka;
-using FalconFX.ServiceDefaults;
+using Microsoft.Extensions.Logging;
 using static FalconFX.ServiceDefaults.Librdkafka;
 
-namespace FalconFX.MatchingEngine;
+namespace FalconFX.ServiceDefaults;
 
 /// <summary>
 ///     Writes one topic with librdkafka directly. Compared with the managed producer, messages are
@@ -26,7 +26,7 @@ internal abstract unsafe class NativeProducer : IDisposable
     {
         ArgumentNullException.ThrowIfNull(config);
         if (!Environment.Is64BitProcess)
-            throw new PlatformNotSupportedException("The matching engine needs a 64-bit process.");
+            throw new PlatformNotSupportedException("The Kafka producer needs a 64-bit process.");
 
         _logger = logger;
         _client = CreateClient(config);

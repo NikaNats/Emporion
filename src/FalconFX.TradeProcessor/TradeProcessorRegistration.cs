@@ -16,6 +16,7 @@ internal static class TradeProcessorRegistration
     internal static IHostApplicationBuilder AddTradeProcessorServices(this IHostApplicationBuilder builder)
     {
         builder.AddServiceDefaults();
+        var tracing = KafkaTracing.IsEnabled(builder.Configuration);
 
         // 1. Configure High-Throughput Kafka Consumer
         builder.AddKafkaConsumer<Ignore, TradeMessage>("kafka", settings =>
@@ -32,8 +33,7 @@ internal static class TradeProcessorRegistration
             settings.Config.ApplyHighThroughputFetch();
             settings.Config.SessionTimeoutMs = 10_000; // a crashed instance's partitions move after 10 s
             settings.Config.HeartbeatIntervalMs = 3_000;
-            settings.Config.ConsumeResultFields =
-                KafkaTracing.IsEnabled(builder.Configuration) ? "topic,headers" : "topic";
+            settings.Config.ConsumeResultFields = tracing ? "topic,headers" : "topic";
             settings.Config.MaxPollIntervalMs = 300000;
             settings.Config.SocketTimeoutMs = 30000;
             settings.Config.ApplyKafkaSecurity(builder.Configuration);
@@ -58,13 +58,14 @@ internal static class TradeProcessorRegistration
         builder.AddNpgsqlDbContext<TradeDbContext>("trade-db", settings =>
         {
             settings.ConnectionString = tradeDbConnectionString;
+            settings.DisableTracing = !tracing;
         });
 
         // AddNpgsqlDbContext only registers the DbContext. The binary COPY hot path needs the
         // underlying data source, so register it explicitly against the same connection string.
         builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(tradeDbConnectionString));
 
-        builder.AddRedisClient("redis");
+        builder.AddRedisClient("redis", settings => settings.DisableTracing = !tracing);
         builder.Services.AddHostedService<Worker>();
 
         // 3. Real readiness checks (PostgreSQL, Kafka, Redis) alongside the "self" liveness check.

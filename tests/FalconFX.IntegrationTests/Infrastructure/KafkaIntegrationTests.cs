@@ -1,6 +1,7 @@
-﻿using Confluent.Kafka;
+using Confluent.Kafka;
 using FalconFX.MarketMaker;
 using FalconFX.Protos;
+using FalconFX.ServiceDefaults;
 using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -83,5 +84,17 @@ public class KafkaIntegrationTests : IAsyncLifetime
         orderRequest.Price.Should().BeInRange(99, 101);
         orderRequest.Side.Should().BeOneOf(1, 2); // 1 = Buy, 2 = Sell
         orderRequest.Quantity.Should().Be(10);
+        orderRequest.Symbol.Should().Be("EURUSD");
+        consumeResult.Message.Key.Should().Be(KafkaPartitioning.GetSymbolKey("EURUSD"));
+
+        // Orders are handed over in batches of reused memory: each must still arrive as itself.
+        var ids = new HashSet<long> { orderRequest.Id };
+        for (var i = 0; i < 5_000; i++)
+        {
+            var next = consumer.Consume(TimeSpan.FromSeconds(10));
+            next.Should().NotBeNull();
+            next.Partition.Should().Be(consumeResult.Partition);
+            ids.Add(SubmitOrderRequest.Parser.ParseFrom(next.Message.Value).Id).Should().BeTrue();
+        }
     }
 }

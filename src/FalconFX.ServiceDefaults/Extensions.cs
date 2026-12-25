@@ -64,7 +64,7 @@ public static class Extensions
             logging.IncludeScopes = true;
         });
 
-        builder.Services.AddOpenTelemetry()
+        var telemetry = builder.Services.AddOpenTelemetry()
             .WithMetrics(metrics =>
             {
                 metrics.AddAspNetCoreInstrumentation()
@@ -77,8 +77,11 @@ public static class Extensions
                     "FalconFX.MarketMaker",
                     "FalconFX.TradeProcessor",
                     "FalconFX.Gateway");
-            })
-            .WithTracing(tracing =>
+            });
+
+        // Without an exporter nobody would see the traces, but every order would still create one.
+        if (KafkaTracing.IsEnabled(builder.Configuration))
+            telemetry.WithTracing(tracing =>
             {
                 // Sampling every order at 50k-1M ops/s creates GC/CPU pressure. Production
                 // samples 1% of new traces; downstream services follow the caller's decision

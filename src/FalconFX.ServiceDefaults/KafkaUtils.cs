@@ -56,14 +56,15 @@ public static class KafkaUtils
 
     /// <summary>
     ///     Fetch settings for consumers that must keep up with a busy topic. By default librdkafka
-    ///     pauses fetching for a full second once 100,000 messages are buffered, which caps a fast
-    ///     consumer at a fraction of what broker and network deliver.
+    ///     pauses fetching for a full second once enough messages are buffered, which caps a fast
+    ///     consumer at a fraction of what broker and network deliver. With a pause of 1 ms a buffer of
+    ///     100,000 messages is enough; 500,000 took more memory and were not faster.
     /// </summary>
     public static ConsumerConfig ApplyHighThroughputFetch(this ConsumerConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
 
-        config.QueuedMinMessages = 500_000;
+        config.QueuedMinMessages = 100_000;
         config.QueuedMaxMessagesKbytes = 128 * 1024; // upper bound of the read-ahead memory
         config.FetchMaxBytes = 64 * 1024 * 1024;
         config.MaxPartitionFetchBytes = 8 * 1024 * 1024;
