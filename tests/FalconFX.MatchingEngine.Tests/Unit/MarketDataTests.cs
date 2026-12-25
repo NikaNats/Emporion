@@ -1,5 +1,9 @@
 using FalconFX.MatchingEngine.Models;
 using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
+using StackExchange.Redis;
+using Order = FalconFX.MatchingEngine.Models.Order;
 using static FalconFX.MatchingEngine.Tests.EngineTestHelpers;
 
 namespace FalconFX.MatchingEngine.Tests.Unit;
@@ -31,9 +35,53 @@ public class MarketDataTests
         book.Asks.Should().Equal(new BookLevel(12_010, 9));
         books.Single(b => b.Symbol == "EURUSD").Bids.Should().BeEmpty();
 
-        var message = DepthPublisher.ToMessage(book);
+        var message = DepthPublisher.ToMessage(book, epoch: 7, sequence: 3, timestamp: 1_000);
         message.Bids.Select(l => (l.Price, l.Quantity)).Should().Equal((12_000, 6), (11_990, 1));
+        (message.Epoch, message.Sequence, message.Timestamp).Should().Be((7, 3, 1_000));
         await engine.StopAsync(CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData("EURUSD", 100, "1.1")]
+    [InlineData("USDJPY", 12_500, "125")]
+    [InlineData("BTCUSD", 100_000, "100000")]
+    public void Depth_ShouldSayHowToShowItsPrices(string symbol, long ticks, string expected)
+    {
+        var format = DepthPublisher.ToMessage(new BookDepth(symbol, ticks, [], []), 1, 1, 1).PriceFormat;
+
+        ((ticks + format.Offset) / (decimal)Math.Pow(10, format.Decimals)).Should().Be(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture));
+        ticks.Should().BeInRange(format.MinPrice, format.MaxPrice);
+    }
+
+    [Fact]
+    public async Task PublishedBooks_ShouldBeNumberedPerSymbolEvenWhenRedisFails()
+    {
+        var messages = new System.Collections.Concurrent.ConcurrentQueue<Protos.OrderBookDepth>();
+        var subscriber = Substitute.For<ISubscriber>();
+        subscriber.PublishAsync(Arg.Any<RedisChannel>(), Arg.Any<RedisValue>(), Arg.Any<CommandFlags>()).Returns(call =>
+        {
+            messages.Enqueue(Protos.OrderBookDepth.Parser.ParseFrom((byte[])call.Arg<RedisValue>()!));
+            return messages.Count == 2 ? Task.FromException<long>(new RedisException("gone")) : Task.FromResult(1L);
+        });
+        var redis = Substitute.For<IConnectionMultiplexer>();
+        redis.GetSubscriber().Returns(subscriber);
+        using var engine = CreateEngine(new FakeTradeProducer());
+        await engine.StartAsync(CancellationToken.None);
+        using var publisher = new DepthPublisher(engine, redis, NullLogger<DepthPublisher>.Instance);
+        await publisher.StartAsync(CancellationToken.None);
+
+        for (var price = 12_000; messages.Count(m => m.Symbol == "USDJPY") < 4; price++)
+        {
+            await engine.SubmitAsync(Order(price, OrderSide.Buy, price, 1));
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+        }
+
+        await publisher.StopAsync(CancellationToken.None);
+        await engine.StopAsync(CancellationToken.None);
+        messages.Select(m => m.Epoch).Distinct().Should().ContainSingle().Which.Should().BePositive();
+        messages.Should().OnlyContain(m => m.Timestamp >= m.Epoch);
+        foreach (var symbol in messages.GroupBy(m => m.Symbol))
+            symbol.Select(m => m.Sequence).Should().Equal(Enumerable.Range(1, symbol.Count()).Select(i => (long)i));
     }
 
     [Fact]

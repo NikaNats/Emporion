@@ -95,4 +95,16 @@ message OrderBookDepth {
   int64 last_price = 2;          // Last trade, or -1
   repeated PriceLevel bids = 3;  // Highest price first
   repeated PriceLevel asks = 4;  // Lowest price first
+  int64 epoch = 5;               // Grows when the engine restarts; sequence starts again at 1
+  int64 sequence = 6;            // Grows by one per symbol, so readers can recognize old and missed messages
+  int64 timestamp = 7;           // When the engine read the book, in Unix milliseconds
+  PriceFormat price_format = 8;
+}
+
+// How to show and check the integer prices of an instrument: (price + offset) / 10^decimals.
+message PriceFormat {
+  int64 offset = 1;
+  int32 decimals = 2;
+  int64 min_price = 3;  // Lowest valid price, before the offset
+  int64 max_price = 4;
 }

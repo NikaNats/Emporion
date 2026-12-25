@@ -21,10 +21,20 @@ internal sealed class DepthPublisher(
     /// <summary>Unchanged books are repeated this often, for a Gateway that has just started.</summary>
     private static readonly TimeSpan RepeatInterval = TimeSpan.FromSeconds(1);
 
+    private static readonly Dictionary<string, PriceFormat> PriceFormats = InstrumentCatalog.All.ToDictionary(
+        i => i.Symbol,
+        i => new PriceFormat
+        {
+            Offset = i.PriceOffset, Decimals = i.PriceDecimals, MinPrice = i.MinPrice, MaxPrice = i.MaxPrice
+        },
+        StringComparer.Ordinal);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var subscriber = redis.GetSubscriber();
         var published = new Dictionary<string, (BookDepth Book, long At)>(StringComparer.Ordinal);
+        var sequences = InstrumentCatalog.All.ToDictionary(i => i.Symbol, _ => 0L, StringComparer.Ordinal);
+        var epoch = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var isFailing = false;
         using var timer = new PeriodicTimer(Interval);
         try
@@ -32,6 +42,7 @@ internal sealed class DepthPublisher(
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
                 var books = await engine.CaptureDepthAsync(stoppingToken).ConfigureAwait(false);
+                var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 try
                 {
                     foreach (var book in books)
@@ -40,7 +51,10 @@ internal sealed class DepthPublisher(
                             Stopwatch.GetElapsedTime(last.At) < RepeatInterval)
                             continue;
 
-                        await subscriber.PublishAsync(Channel, ToMessage(book).ToByteArray()).ConfigureAwait(false);
+                        // Counted before publishing: a message may arrive although Redis reported an
+                        // error, and two different books must never have the same number.
+                        var message = ToMessage(book, epoch, ++sequences[book.Symbol], timestamp);
+                        await subscriber.PublishAsync(Channel, message.ToByteArray()).ConfigureAwait(false);
                         published[book.Symbol] = (book, Stopwatch.GetTimestamp());
                     }
 
@@ -59,12 +73,16 @@ internal sealed class DepthPublisher(
         }
     }
 
-    internal static OrderBookDepth ToMessage(BookDepth book) => new()
+    internal static OrderBookDepth ToMessage(BookDepth book, long epoch, long sequence, long timestamp) => new()
     {
         Symbol = book.Symbol,
         LastPrice = book.LastPrice,
         Bids = { book.Bids.Select(ToMessage) },
-        Asks = { book.Asks.Select(ToMessage) }
+        Asks = { book.Asks.Select(ToMessage) },
+        Epoch = epoch,
+        Sequence = sequence,
+        Timestamp = timestamp,
+        PriceFormat = PriceFormats[book.Symbol]
     };
 
     private static PriceLevel ToMessage(BookLevel level) => new() { Price = level.Price, Quantity = level.Quantity };

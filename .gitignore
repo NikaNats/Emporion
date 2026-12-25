@@ -89,3 +89,7 @@ logs/
 # Publish outputs
 publish/
 *.publishproj
+# Browser tests
+node_modules/
+test-results/
+playwright-report/
