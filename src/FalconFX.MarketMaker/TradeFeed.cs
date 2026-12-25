@@ -12,6 +12,7 @@ namespace FalconFX.MarketMaker;
 internal sealed class TradeFeed(IConfiguration config, ILogger logger)
 {
     private const string Topic = "trades";
+    private const int MaxStartAttempts = 10;
 
     // When the simulation cannot keep up, the oldest trades are the least interesting.
     private readonly Channel<TradeMessage> _trades = Channel.CreateBounded<TradeMessage>(
@@ -32,8 +33,20 @@ internal sealed class TradeFeed(IConfiguration config, ILogger logger)
         try
         {
             await KafkaUtils.EnsureTopicExistsAsync(config, logger, Topic).ConfigureAwait(false);
-            var topic = await KafkaUtils.DescribeTopicAsync(config, Topic, token).ConfigureAwait(false);
-            await Task.Run(() => Read(topic.PartitionCount, token), CancellationToken.None).ConfigureAwait(false);
+            for (var attempt = 1;; attempt++)
+                try
+                {
+                    var topic = await KafkaUtils.DescribeTopicAsync(config, Topic, token).ConfigureAwait(false);
+                    await Task.Run(() => Read(topic.PartitionCount, token), CancellationToken.None)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (KafkaException ex) when (!Started.IsCompleted && attempt < MaxStartAttempts)
+                {
+                    // A topic that was just created can take a moment until it can be read.
+                    logger.LogTradeFeedInterrupted(ex.Error.Reason);
+                    await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+                }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
