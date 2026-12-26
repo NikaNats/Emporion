@@ -81,6 +81,14 @@ message TradeExecuted {
   sfixed64 log_id = 8;  // Identifies the orders topic, because offsets restart in a new topic
   int64 maker_account_id = 9;
   int64 taker_account_id = 10;
+  reserved 15;  // Tells a TradeBatch from a single trade, see there
+}
+
+// A message of the topic "trades": consecutive trades of one instrument, oldest first. Earlier versions
+// wrote a single TradeExecuted instead. Its first field is never number 15, so the first byte of a
+// message tells which of the two it is. Fields that are added here need higher numbers.
+message TradeBatch {
+  repeated TradeExecuted trades = 15;
 }
 
 message PriceLevel {

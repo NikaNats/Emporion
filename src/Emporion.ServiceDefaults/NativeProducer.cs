@@ -141,36 +141,58 @@ internal abstract unsafe class NativeProducer : IDisposable
     protected sealed class Batch
     {
         private const MessageFlags Flags = MessageFlags.Copy | MessageFlags.Block;
-        // Without linger.ms every batch wakes the client's sender, so a busy writer needs large ones.
-        private const int Capacity = 4096;
         private const int KeySize = sizeof(long);
-        private const int SlotSize = 256;
-
-        /// <summary>Longest value that fits.</summary>
-        public const int MaxValueSize = SlotSize - KeySize;
 
         private readonly NativeProducer _producer;
 
         // Both arrays are pinned for good, so that native code can read them. The key of every message
         // is stored in front of its value.
-        private readonly Message[] _messages = GC.AllocateArray<Message>(Capacity, pinned: true);
-        private readonly byte[] _data = GC.AllocateUninitializedArray<byte>(Capacity * SlotSize, pinned: true);
+        private readonly Message[] _messages;
+        private readonly byte[] _data;
+        private readonly int _slotSize;
         private int _count;
 
-        public Batch(NativeProducer producer)
+        /// <param name="producer">Sends the messages.</param>
+        /// <param name="capacity">
+        ///     Messages that are handed over together. Without linger.ms every batch wakes the client's
+        ///     sender, so a busy writer needs large ones.
+        /// </param>
+        /// <param name="maxValueSize">Longest value that fits.</param>
+        public Batch(NativeProducer producer, int capacity = 4096, int maxValueSize = 256 - KeySize)
         {
             _producer = producer;
+            _slotSize = KeySize + maxValueSize;
+            _messages = GC.AllocateArray<Message>(capacity, pinned: true);
+            _data = GC.AllocateUninitializedArray<byte>(capacity * _slotSize, pinned: true);
             var data = (byte*)Marshal.UnsafeAddrOfPinnedArrayElement(_data, 0);
             for (var i = 0; i < _messages.Length; i++)
             {
-                _messages[i].Key = data + i * SlotSize;
+                _messages[i].Key = data + i * _slotSize;
                 _messages[i].KeyLength = KeySize;
-                _messages[i].Payload = data + i * SlotSize + KeySize;
+                _messages[i].Payload = data + i * _slotSize + KeySize;
             }
         }
 
+        public bool IsFull => _count == _messages.Length;
+
         /// <summary>Where the value of the next message has to be written before <see cref="Add" />.</summary>
-        public Span<byte> NextValue => _data.AsSpan(_count * SlotSize + KeySize, MaxValueSize);
+        public Span<byte> NextValue => ValueOf(_count);
+
+        /// <summary>
+        ///     Adds a message whose value is written later, before the next <see cref="Flush" />, with
+        ///     <see cref="ValueOf" /> and <see cref="Resize" />. The batch must not be full.
+        /// </summary>
+        /// <returns>The position of the message.</returns>
+        public int Reserve(long key, nint opaque)
+        {
+            BinaryPrimitives.WriteInt64BigEndian(_data.AsSpan(_count * _slotSize, KeySize), key);
+            _messages[_count].Opaque = opaque;
+            return _count++;
+        }
+
+        public Span<byte> ValueOf(int position) => _data.AsSpan(position * _slotSize + KeySize, _slotSize - KeySize);
+
+        public void Resize(int position, int valueSize) => _messages[position].PayloadLength = (nuint)valueSize;
 
         /// <param name="key">Decides the partition.</param>
         /// <param name="valueSize">Bytes that were written to <see cref="NextValue" />.</param>
@@ -178,18 +200,16 @@ internal abstract unsafe class NativeProducer : IDisposable
         /// <param name="activity">Sent along if it is sampled.</param>
         public void Add(long key, int valueSize, nint opaque, Activity? activity)
         {
-            BinaryPrimitives.WriteInt64BigEndian(_data.AsSpan(_count * SlotSize, KeySize), key);
-            ref var message = ref _messages[_count++];
-            message.PayloadLength = (nuint)valueSize;
-            message.Opaque = opaque;
+            var position = Reserve(key, opaque);
+            Resize(position, valueSize);
 
             if (activity is { Recorded: true })
             {
                 _count--; // earlier messages go first
                 Flush();
-                ProduceTraced(in message, activity);
+                ProduceTraced(in _messages[position], activity);
             }
-            else if (_count == Capacity)
+            else if (IsFull)
             {
                 Flush();
             }

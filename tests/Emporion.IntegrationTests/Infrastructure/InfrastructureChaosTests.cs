@@ -153,7 +153,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
                                                  """, cancellationToken);
         }
 
-        var mockConsumer = Substitute.For<IConsumer<Ignore, TradeMessage>>();
+        var mockConsumer = Substitute.For<IConsumer<Ignore, TradeLogEntry>>();
         var mockRedis = Substitute.For<IConnectionMultiplexer>();
         var mockRedisDb = Substitute.For<IDatabase>();
         mockRedis.GetDatabase(Arg.Any<int>(), Arg.Any<object>()).Returns(mockRedisDb);
@@ -442,7 +442,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
         IServiceProvider services)
     {
         var storedOffsets = new ConcurrentQueue<long>();
-        var consumer = Substitute.For<IConsumer<Ignore, TradeMessage>>();
+        var consumer = Substitute.For<IConsumer<Ignore, TradeLogEntry>>();
         consumer.When(c => c.StoreOffset(Arg.Any<TopicPartitionOffset>()))
             .Do(call => storedOffsets.Enqueue(call.Arg<TopicPartitionOffset>().Offset.Value));
 
