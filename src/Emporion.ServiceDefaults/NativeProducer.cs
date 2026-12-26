@@ -141,7 +141,8 @@ internal abstract unsafe class NativeProducer : IDisposable
     protected sealed class Batch
     {
         private const MessageFlags Flags = MessageFlags.Copy | MessageFlags.Block;
-        private const int Capacity = 256;
+        // Without linger.ms every batch wakes the client's sender, so a busy writer needs large ones.
+        private const int Capacity = 4096;
         private const int KeySize = sizeof(long);
         private const int SlotSize = 256;
 
