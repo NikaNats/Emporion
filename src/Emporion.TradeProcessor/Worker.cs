@@ -15,6 +15,11 @@ using StackExchange.Redis;
 
 namespace Emporion.TradeProcessor;
 
+/// <param name="Offset">
+///     Up to where the partition is finished once this item is stored. Kafka's offsets count messages, so
+///     only the last trade of a message carries the offset of that message. The trades before it carry the
+///     previous one: a batch may end in the middle of a message, and the rest must be read again after a crash.
+/// </param>
 public readonly record struct TradeWorkItem(
     TradeBatchRow? Record,
     int Partition,
@@ -22,6 +27,22 @@ public readonly record struct TradeWorkItem(
     ActivityContext TraceContext = default)
 {
     public static TradeWorkItem Skip(int partition, long offset) => new(null, partition, offset);
+
+    /// <summary>Adds the trades of one message.</summary>
+    internal static void AddMessage(
+        List<TradeWorkItem> items,
+        ReadOnlySpan<TradeMessage> trades,
+        int partition,
+        long offset,
+        ActivityContext traceContext)
+    {
+        for (var i = 0; i < trades.Length; i++)
+            items.Add(new TradeWorkItem(
+                TradeBatchRow.FromMessage(in trades[i]),
+                partition,
+                i == trades.Length - 1 ? offset : offset - 1,
+                traceContext));
+    }
 }
 
 /// <summary>Trades that are stored together, and the last offset of each partition among them.</summary>
@@ -73,7 +94,7 @@ public sealed class Worker : BackgroundService
         "tradeprocessor.ticker.updates", "updates", "Total ticker updates published to Redis");
 
     private readonly IConfiguration _config;
-    private readonly IConsumer<Ignore, TradeMessage> _consumer;
+    private readonly IConsumer<Ignore, TradeLogEntry> _consumer;
 
     // O(partitions) watermark instead of an unbounded per-message queue.
     private readonly ConcurrentDictionary<int, long> _committedOffsets = new();
@@ -95,7 +116,7 @@ public sealed class Worker : BackgroundService
     public Worker(
         ILogger<Worker> logger,
         IServiceProvider serviceProvider,
-        IConsumer<Ignore, TradeMessage> consumer,
+        IConsumer<Ignore, TradeLogEntry> consumer,
         IConnectionMultiplexer redis,
         IConfiguration config)
     {
@@ -373,10 +394,11 @@ public sealed class Worker : BackgroundService
 
     private async Task ConsumeKafkaLoopAsync(CancellationToken token)
     {
-        using var reader = new KafkaLogReader<TradeMessage>(
-            _consumer, new TradeMessageDeserializer(new SymbolCache()), KafkaTracing.IsEnabled(_config));
+        using var reader = new KafkaLogReader<TradeLogEntry>(
+            _consumer, new TradeLogEntryDeserializer(new SymbolCache()), KafkaTracing.IsEnabled(_config));
         if (!reader.IsNative) _logger.LogManagedConsume();
 
+        List<TradeWorkItem> workItems = [];
         var sinceLastDrain = 0;
         var drainClock = Stopwatch.StartNew();
 
@@ -405,9 +427,10 @@ public sealed class Worker : BackgroundService
                     {
                         // Redis publication happens only after the PostgreSQL commit (see
                         // PersistBatchWithRetryAsync) so clients never see phantom tickers.
-                        var workItem = ToWorkItem(in logged);
-                        if (!_tradeChannel.Writer.TryWrite(workItem))
-                            await _tradeChannel.Writer.WriteAsync(workItem, token).ConfigureAwait(false);
+                        ToWorkItems(in logged, workItems);
+                        foreach (var workItem in workItems)
+                            if (!_tradeChannel.Writer.TryWrite(workItem))
+                                await _tradeChannel.Writer.WriteAsync(workItem, token).ConfigureAwait(false);
 
                         found = reader.TryRead(0, out logged);
                         DrainIfDue(force: false);
@@ -427,23 +450,21 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    private TradeWorkItem ToWorkItem(in LoggedMessage<TradeMessage> logged)
+    private void ToWorkItems(in LoggedMessage<TradeLogEntry> logged, List<TradeWorkItem> items)
     {
-        ref readonly var trade = ref logged.Value;
-        if (trade.IsMalformed)
+        items.Clear();
+        var trades = logged.Value.Trades;
+        if (trades.IsEmpty)
         {
-            _logger.LogKafkaConsumeWarning($"Discarding unparsable trade at {Topic} [{logged.Partition}] @{logged.Offset}");
+            _logger.LogKafkaConsumeWarning($"Discarding unparsable trades at {Topic} [{logged.Partition}] @{logged.Offset}");
 
             // The skip travels through the batch channel so its offset is released only after
             // every earlier trade has been committed.
-            return TradeWorkItem.Skip(logged.Partition, logged.Offset);
+            items.Add(TradeWorkItem.Skip(logged.Partition, logged.Offset));
+            return;
         }
 
-        return new TradeWorkItem(
-            TradeBatchRow.FromMessage(in trade),
-            logged.Partition,
-            logged.Offset,
-            KafkaTracing.Extract(logged.Headers));
+        TradeWorkItem.AddMessage(items, trades, logged.Partition, logged.Offset, KafkaTracing.Extract(logged.Headers));
     }
 
     private void DrainAndStoreOffsets()

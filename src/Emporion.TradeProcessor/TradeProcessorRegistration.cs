@@ -19,7 +19,7 @@ internal static class TradeProcessorRegistration
         var tracing = KafkaTracing.IsEnabled(builder.Configuration);
 
         // 1. Configure High-Throughput Kafka Consumer
-        builder.AddKafkaConsumer<Ignore, TradeMessage>("kafka", settings =>
+        builder.AddKafkaConsumer<Ignore, TradeLogEntry>("kafka", settings =>
         {
             // This check builds a producer from the consumer's settings, which Kafka rejects, so it
             // always reported Unhealthy. AddEmporionKafkaCheck below asks the broker instead.
@@ -37,7 +37,7 @@ internal static class TradeProcessorRegistration
             settings.Config.MaxPollIntervalMs = 300000;
             settings.Config.SocketTimeoutMs = 30000;
             settings.Config.ApplyKafkaSecurity(builder.Configuration);
-        }, consumerBuilder => consumerBuilder.SetValueDeserializer(new TradeMessageDeserializer(new SymbolCache())));
+        }, consumerBuilder => consumerBuilder.SetValueDeserializer(new TradeLogEntryDeserializer(new SymbolCache())));
 
         // 2. Configure PostgreSQL
         var tradeDbConnectionString = builder.Configuration.GetConnectionString("trade-db")

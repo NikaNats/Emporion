@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Confluent.Kafka;
 using Emporion.MatchingEngine;
 using Emporion.Protos;
@@ -31,6 +32,11 @@ public class KafkaTradePublisherDeliveryTests : IAsyncLifetime
         await KafkaUtils.EnsureTopicExistsAsync(
             configuration, NullLogger.Instance, "trades", ct: TestContext.Current.CancellationToken);
 
+        // The trades alternate between two instruments.
+        string[] symbols = ["EURUSD", "GBPUSD"];
+        long[] keys = [.. symbols.Select(KafkaPartitioning.GetSymbolKey)];
+        TradeRoute[] routes = [.. symbols.Select((s, i) => new TradeRoute(keys[i], Encoding.UTF8.GetBytes(s)))];
+
         var tracker = new DeliveryWatermarkTracker();
         using var activity = new Activity("order").SetIdFormat(ActivityIdFormat.W3C);
         activity.ActivityTraceFlags = ActivityTraceFlags.Recorded;
@@ -45,12 +51,11 @@ public class KafkaTradePublisherDeliveryTests : IAsyncLifetime
                    NullLogger<KafkaTradePublisher>.Instance))
         {
             var writer = publisher.CreateWriter();
-            var route = new TradeRoute(KafkaPartitioning.GetSymbolKey("EURUSD"), "EURUSD"u8.ToArray());
             for (var i = 0; i < count; i++)
             {
                 var ticket = tracker.CreateTicket(new TopicPartitionOffset("orders", 2, i));
                 writer.Write(
-                    new TradeMessage { Id = i, Price = 100, Symbol = "EURUSD" }, route, in ticket,
+                    new TradeMessage { Id = i, Price = 100, Symbol = symbols[i % 2] }, routes[i % 2], in ticket,
                     i == tracedTrade ? activity : null);
                 ticket.Seal(trades: 1);
             }
@@ -67,16 +72,28 @@ public class KafkaTradePublisherDeliveryTests : IAsyncLifetime
             BootstrapServers = bootstrap, GroupId = "delivery-check", AutoOffsetReset = AutoOffsetReset.Earliest
         }).Build();
         consumer.Subscribe("trades");
-        for (var i = 0; i < count; i++)
+        var next = new Dictionary<long, int> { [keys[0]] = 0, [keys[1]] = 1 };
+        var messages = 0;
+        for (var received = 0; received < count; messages++)
         {
             var result = consumer.Consume(WaitLimit);
             Assert.NotNull(result);
-            Assert.Equal(KafkaPartitioning.GetSymbolKey("EURUSD"), result.Message.Key);
-            Assert.Equal(i, TradeExecuted.Parser.ParseFrom(result.Message.Value).Id);
+            var trades = TradeBatch.Parser.ParseFrom(result.Message.Value).Trades;
+            foreach (var trade in trades)
+            {
+                Assert.Equal(next[result.Message.Key], trade.Id);
+                next[result.Message.Key] += 2;
+            }
+
+            // Only the traced trade carries its trace, so it is alone in its message.
+            var isTraced = trades.Any(t => t.Id == tracedTrade);
+            if (isTraced) Assert.Single(trades);
             Assert.Equal(
-                i == tracedTrade ? activity.TraceId : default, KafkaTracing.Extract(result.Message.Headers).TraceId);
+                isTraced ? activity.TraceId : default, KafkaTracing.Extract(result.Message.Headers).TraceId);
+            received += trades.Count;
         }
 
+        messages.Should().BeLessThan(count / 20, "consecutive trades of an instrument share a message");
         consumer.Close();
     }
 }

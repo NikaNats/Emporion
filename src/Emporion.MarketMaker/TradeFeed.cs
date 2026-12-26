@@ -65,8 +65,8 @@ internal sealed class TradeFeed(IConfiguration config, ILogger logger)
     private void Read(int partitions, CancellationToken token)
     {
         var symbols = new SymbolCache([.. SimulatedInstrument.All.Select(i => i.Symbol)]);
-        var deserializer = new TradeMessageDeserializer(symbols);
-        using var consumer = new ConsumerBuilder<Ignore, TradeMessage>(new ConsumerConfig
+        var deserializer = new TradeLogEntryDeserializer(symbols);
+        using var consumer = new ConsumerBuilder<Ignore, TradeLogEntry>(new ConsumerConfig
         {
             BootstrapServers = config.GetConnectionString("kafka"),
             GroupId = "market-maker", // required by the client; no offsets are stored
@@ -81,12 +81,13 @@ internal sealed class TradeFeed(IConfiguration config, ILogger logger)
             .Select(p => new TopicPartitionOffset(p, consumer.QueryWatermarkOffsets(p, TimeSpan.FromSeconds(10)).High))
             .ToList());
         _started.TrySetResult();
-        using var reader = new KafkaLogReader<TradeMessage>(consumer, deserializer, readHeaders: false);
+        using var reader = new KafkaLogReader<TradeLogEntry>(consumer, deserializer, readHeaders: false);
         while (!token.IsCancellationRequested)
             try
             {
-                if (reader.TryRead(100, out var logged) && !logged.Value.IsMalformed)
-                    _trades.Writer.TryWrite(logged.Value);
+                if (reader.TryRead(100, out var logged))
+                    foreach (ref readonly var trade in logged.Value.Trades)
+                        _trades.Writer.TryWrite(trade);
             }
             catch (KafkaException ex) when (!ex.Error.IsFatal)
             {

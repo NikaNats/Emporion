@@ -92,8 +92,9 @@ internal sealed class SystemBenchmark : IDisposable
 
         using (var engine = StartEngine())
         {
-            var rate = MeasureEngine(flow.Length, trades);
+            var rate = MeasureEngine(flow.Length);
             Report("Engine, Kafka to Kafka", rate, "messages/s", engine);
+            Report("Trades per Kafka message", (double)trades / CountMessages("trades"), "trades");
         }
 
         using (var processor = StartTradeProcessor())
@@ -206,20 +207,23 @@ internal sealed class SystemBenchmark : IDisposable
     }
 
     /// <summary>Counts from the first tenth of the trades on, so that the start of the service is left out.</summary>
-    private double MeasureEngine(int messages, long trades)
+    private double MeasureEngine(int messages)
     {
+        // A message can hold several trades, so their number does not tell when the engine is done.
+        // That is when nothing has been added for a while; what counts is the time of the last growth.
+        var samples = new List<(long At, long Count)>();
         var started = Stopwatch.GetTimestamp();
-        long first = 0, firstAt = 0;
-        while (true)
+        while (samples.Count == 0 || Stopwatch.GetElapsedTime(samples[^1].At) < TimeSpan.FromSeconds(3))
         {
             var count = CountMessages("trades");
-            var now = Stopwatch.GetTimestamp();
-            if (first == 0 && count >= trades / 10) (first, firstAt) = (count, now);
-            if (count >= trades)
-                return messages * ((double)(count - first) / trades) / Stopwatch.GetElapsedTime(firstAt, now).TotalSeconds;
-            if (Stopwatch.GetElapsedTime(started) > Limit) throw new TimeoutException($"Only {count:N0} of {trades:N0} trades.");
+            if (count > (samples.Count == 0 ? 0 : samples[^1].Count)) samples.Add((Stopwatch.GetTimestamp(), count));
+            if (Stopwatch.GetElapsedTime(started) > Limit) throw new TimeoutException("The engine does not finish.");
             Thread.Sleep(2);
         }
+
+        var (end, total) = samples[^1];
+        var (start, first) = samples.First(s => s.Count >= total / 10);
+        return messages * ((double)(total - first) / total) / Stopwatch.GetElapsedTime(start, end).TotalSeconds;
     }
 
     private long CountMessages(string topic)

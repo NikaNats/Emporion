@@ -198,7 +198,7 @@ public class EngineRestartTests : IAsyncLifetime
         {
             var result = consumer.Consume(WaitLimit);
             result.Should().NotBeNull("a trade should have been published");
-            trades.Add(TradeExecuted.Parser.ParseFrom(result!.Message.Value));
+            trades.AddRange(TradeBatch.Parser.ParseFrom(result!.Message.Value).Trades);
         }
 
         consumer.Close();

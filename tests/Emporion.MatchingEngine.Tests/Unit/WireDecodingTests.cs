@@ -61,13 +61,87 @@ public class WireDecodingTests
             var expected = RandomTrade(random);
             var actual = TradeMessage.Decode(expected.ToByteArray(), Symbols);
 
-            (actual.Id, actual.LogId, actual.MakerOrderId, actual.TakerOrderId, actual.MakerAccountId,
-                    actual.TakerAccountId, actual.Price, actual.Quantity, actual.Timestamp, actual.Symbol)
-                .Should().Be((expected.Id, expected.LogId, expected.MakerOrderId, expected.TakerOrderId,
-                    expected.MakerAccountId, expected.TakerAccountId, expected.Price, expected.Quantity,
-                    expected.Timestamp, expected.Symbol));
+            ShouldMatch(expected, actual);
         }
     }
+
+    [Fact]
+    public void TradeBatches_ShouldBeIdenticalToTheOfficialBytesAndReadBack()
+    {
+        var random = new Random(4);
+        var entry = new TradeLogEntry();
+        for (var i = 0; i < 2_000; i++)
+        {
+            var expected = new TradeBatch();
+            var buffer = new byte[64 * 1024];
+            var length = 0;
+            for (var count = random.Next(1, 200); count > 0; count--)
+            {
+                var trade = RandomTrade(random);
+                if (random.Next(10) == 0) trade.Symbol = new string('X', random.Next(30, 65)); // two bytes of length
+                expected.Trades.Add(trade);
+
+                var symbol = System.Text.Encoding.UTF8.GetBytes(trade.Symbol);
+                var decoded = TradeMessage.Decode(trade.ToByteArray(), Symbols);
+                var target = buffer.AsSpan(length, TradeLogEntry.MaxAppendedSize(symbol.Length));
+                length += TradeLogEntry.Append(target, in decoded, symbol);
+            }
+
+            Assert.True(buffer.AsSpan(0, length).SequenceEqual(expected.ToByteArray()));
+            entry.Decode(buffer.AsSpan(0, length), Symbols);
+            entry.Trades.Length.Should().Be(expected.Trades.Count);
+            for (var t = 0; t < expected.Trades.Count; t++) ShouldMatch(expected.Trades[t], entry.Trades[t]);
+        }
+    }
+
+    [Fact]
+    public void SingleTradesOfEarlierVersions_ShouldStillBeReadable()
+    {
+        var random = new Random(5);
+        var entry = new TradeLogEntry();
+        for (var i = 0; i < 5_000; i++)
+        {
+            var expected = RandomTrade(random);
+            expected.Quantity = 1; // never empty
+            entry.Decode(expected.ToByteArray(), Symbols);
+
+            entry.Trades.Length.Should().Be(1);
+            ShouldMatch(expected, entry.Trades[0]);
+        }
+    }
+
+    [Fact]
+    public void DamagedTradeBatch_ShouldNotLeaveSomeOfItsTrades()
+    {
+        var batch = new TradeBatch
+        {
+            Trades = { new TradeExecuted { Id = 1, Symbol = "EURUSD" }, new TradeExecuted { Id = 2, Symbol = "EURUSD" } }
+        };
+        var bytes = batch.ToByteArray();
+        var entry = new TradeLogEntry();
+
+        entry.Decode(bytes, Symbols);
+        entry.Trades.Length.Should().Be(2);
+
+        // Cut off anywhere but between the two, which is a valid message with one trade.
+        for (var length = 0; length < bytes.Length; length++)
+        {
+            entry.Decode(bytes.AsSpan(0, length), Symbols);
+            entry.Trades.Length.Should().Be(length == bytes.Length / 2 ? 1 : 0, "{0} bytes were left", length);
+        }
+
+        // The second trade says that it is shorter than it is, but still within the message.
+        bytes[bytes.Length / 2 + 1]--;
+        entry.Decode(bytes, Symbols);
+        entry.Trades.IsEmpty.Should().BeTrue();
+    }
+
+    private static void ShouldMatch(TradeExecuted expected, in TradeMessage actual)
+        => (actual.Id, actual.LogId, actual.MakerOrderId, actual.TakerOrderId, actual.MakerAccountId,
+                actual.TakerAccountId, actual.Price, actual.Quantity, actual.Timestamp, actual.Symbol)
+            .Should().Be((expected.Id, expected.LogId, expected.MakerOrderId, expected.TakerOrderId,
+                expected.MakerAccountId, expected.TakerAccountId, expected.Price, expected.Quantity,
+                expected.Timestamp, expected.Symbol));
 
     [Fact]
     public void DamagedInput_ShouldBeRejectedOrReadLikeTheOfficialParser()
