@@ -135,7 +135,8 @@ internal sealed class SystemBenchmark : IDisposable
         using var maker = Start("MarketMaker", ("MarketMaker__BatchIntervalMs", "1"),
             ("MarketMaker__BatchSize", (messagesPerSecond / 1000).ToString(CultureInfo.InvariantCulture)));
 
-        await WaitForTradesAsync(1).ConfigureAwait(false);
+        while (await QueryAsync("""SELECT EXISTS (SELECT FROM "Trades")::int::float8""").ConfigureAwait(false) == 0)
+            await Task.Delay(100).ConfigureAwait(false);
         await Task.Delay(TimeSpan.FromSeconds(warmUpSeconds)).ConfigureAwait(false);
         Service[] services = [maker, engine, processor];
         foreach (var service in services) service.Mark();
@@ -262,14 +263,20 @@ internal sealed class SystemBenchmark : IDisposable
     {
         await WaitForTableAsync().ConfigureAwait(false);
         var started = Stopwatch.GetTimestamp();
+        var size = -1.0;
         while (true)
         {
-            // Reads the whole table, so not more often than twice a second.
-            var count = await QueryAsync("""SELECT count(*)::float8 FROM "Trades" """).ConfigureAwait(false);
+            // Counting reads the whole table, which would take processor time from what is measured. So it
+            // waits until the table has stopped growing. The rate comes from the rows, not from this clock.
+            var sizeBefore = size;
+            size = await QueryAsync("""SELECT pg_relation_size('"Trades"')::float8""").ConfigureAwait(false);
+            var count = size > 0 && size == sizeBefore
+                ? await QueryAsync("""SELECT count(*)::float8 FROM "Trades" """).ConfigureAwait(false)
+                : 0;
             if (count >= expected) return;
             if (Stopwatch.GetElapsedTime(started) > Limit)
                 throw new TimeoutException($"Only {count:N0} of {expected:N0} trades were stored.");
-            await Task.Delay(500).ConfigureAwait(false);
+            await Task.Delay(1000).ConfigureAwait(false);
         }
     }
 

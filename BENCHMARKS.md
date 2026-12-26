@@ -1,15 +1,83 @@
 # 📊 Emporion Performance Benchmark Report
 
-The [current results](#current-results-2026-12-25) come from a cloud container. Everything from [Laptop results](#laptop-results-2026-11-29) on was measured earlier on a much faster machine and older code. The two cannot be compared with each other.
+The [current results](#current-results-2026-12-26) come from a cloud container. Everything from [Laptop results](#laptop-results-2026-11-29) on was measured earlier on a much faster machine and older code. The two cannot be compared with each other.
 
-## Current results (2026-12-25)
+## Current results (2026-12-26)
 
 > **Environment:** cloud container, 4 vCPUs of an Intel Xeon at 2.10 GHz, 16 GB, Ubuntu 24.04 | .NET SDK 11.0.101, runtime 11.0.1  
 > **Shared by everything:** the broker, the database and the load generator run in the same container.  
 > One benchmark at a time, Release, medians with (min–max).  
-> The first three rounds below, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
+> The latest round was measured on 2026-12-26. The three rounds after it, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
 
-### Latest round: the matching thread, with the simulated participants
+### Latest round: fewer steps per trade in PostgreSQL
+
+**Before** is commit `5aef2c9`. Alternating, five runs per version unless noted, with the recorded participants of the round before, so these results can be compared with that section but not with older ones. While the four services work through a waiting log, PostgreSQL used about 1.9 of the 4 CPUs, the engine 0.95 and the TradeProcessor 0.3. The engine did not change; its rows show how much the machine alone varies.
+
+**Full load (`--system … load`).**
+
+| Messages | Metric | Before | After |
+| :--- | :--- | ---: | ---: |
+| 16,000,000, three runs | **Whole system**, messages / sec | 873,726 (866,146–890,190) | **1,141,252** (1,114,364–1,190,656) |
+| | **Kafka to PostgreSQL**, trades / sec | 440,874 (429,875–456,873) | **654,432** (643,275–661,617) |
+| | TradeProcessor, CPU time, startup included | 10.2 s (8.9–10.7) | 10.8 s (10.5–11.8) |
+| | TradeProcessor, peak memory | 323 MB (320–332) | 320 MB (315–329) |
+| | Engine, Kafka to Kafka, messages / sec | 2,019,018 (1,798,846–2,026,983) | 1,932,439 (1,907,501–2,050,609) |
+| 4,000,000 | **Whole system**, messages / sec | 776,022 (705,634–786,511) | **931,440** (902,325–964,248) |
+| | **Kafka to PostgreSQL**, trades / sec | 400,156 (370,162–431,119) | **576,628** (559,286–608,312) |
+| | Engine, Kafka to Kafka, messages / sec | 1,585,901 (1,410,210–1,827,433) | 1,546,966 (1,323,354–1,738,242) |
+| | Write-ahead log per trade, one run | 324 bytes | **268 bytes** |
+
+**Latency (`--system … latency`).** Measured for 20 s after 15 s of warm-up.
+
+| Load | | Before | After |
+| :--- | :--- | ---: | ---: |
+| 11,300 messages/s | Order → DB p50 | 4.63 ms (4.50–4.68) | 4.61 ms (4.45–4.77) |
+| | Order → DB p99 | 6.14 ms (5.84–6.30) | 6.22 ms (5.80–11.78) |
+| | Order → DB p99.9 | 12.69 ms (10.76–17.09) | 15.76 ms (11.27–41.75) |
+| | Match → DB p50 | 2.23 ms (2.19–2.32) | 2.25 ms (2.14–2.31) |
+| | TradeProcessor, CPU / memory | 30.7% / 155 MB | 30.1% / 151 MB |
+| 101,300 messages/s | Order → DB p50 | 5.52 ms (5.44–5.79) | 5.52 ms (5.13–5.76) |
+| | Order → DB p99 | 26.16 ms (20.43–51.05) | 20.90 ms (17.07–25.11) |
+| | Order → DB p99.9 | 85.46 ms (54.12–129.04) | 80.45 ms (63.22–103.69) |
+| | Match → DB p50 | 3.10 ms (3.03–3.31) | 3.00 ms (2.63–3.17) |
+| | TradeProcessor, CPU / memory | 40.6% / 147 MB | 41.4% / 150 MB |
+
+**The latency did not measurably change**: the ranges overlap, and rare delays still depend on the disk. The end point also moved a little. `InsertedAt` used to be read before each single row was written; now it is read before the group that the row belongs to, at most 1,000 rows or 64 KB, is written. Neither includes the commit.
+
+**Searches and size**, 2,000,000 made-up trades of three symbols, warm cache, median of five:
+
+| | Before | After |
+| :--- | ---: | ---: |
+| Newest 50 trades of one symbol | 0.03 ms | 0.03 ms |
+| Newest 50 trades of all symbols | 113 ms | **0.02 ms** |
+| Count 1% of the time, all symbols | 2.5 ms | 1.5 ms |
+| Count 1% of the time, one symbol | **0.6 ms** | 1.1 ms |
+| Count all trades of one symbol | **39 ms** | 62 ms |
+| Newest 50 trades of a symbol that never traded | **0.01 ms** | 53 ms |
+| Table and indexes | 391 MB | 360 MB |
+
+**The trade-off** is in the last searches. The index is sorted by time first, so a search for one symbol also passes the entries of the others. With a time range or a symbol that trades often this is cheap. Without a time limit and with a symbol that rarely trades it reads the whole index, which grows with the table.
+
+What made the difference, tested with four connections that copy 1,600,000 trades and nothing else on the machine, rows per second and PostgreSQL's CPU time per row:
+
+| | Rows / sec | CPU / row |
+| :--- | ---: | ---: |
+| Before | 556,000–579,000 | 6.2–6.4 µs |
+| One index on (`Timestamp`, `Symbol`) | 705,000–710,000 | 4.8–5.0 µs |
+| The same, and rows written by the page | 805,000 | 4.4 µs |
+| For comparison: only the primary key | 947,000 | 3.4 µs |
+| For comparison: no index at all | 1,830,000 | 1.5 µs |
+
+* **One index on (`Timestamp`, `Symbol`)** replaces the one on (`Symbol`, `Timestamp`) and the block range index on the time. New entries always go to its end. Before, every symbol had its own place in the index. The block range index had to be updated by the TradeProcessor every 10 seconds, which is no longer needed.
+* **`COPY` writes rows by the page.** PostgreSQL does this only if no column default is `VOLATILE`, which `clock_timestamp()` is. Otherwise it inserts and logs every row on its own, without saying so. The default is now a small function that returns the same clock and is declared `STABLE`. `now()` would be a little faster, but it is the start of the transaction and would make the latency look shorter than it is.
+
+**Safer upgrades.** Schema changes no longer have a time limit. With the usual 30 seconds, building an index on a very large table would have failed at every start. Instances that start at the same time now take turns; three at once were started six times each on new and old tables.
+
+**The benchmark disturbed the database.** It counted all rows twice a second while it waited. It now waits until the table stops growing and then counts once. Both versions above were measured this way, so "Before" is a little higher than in the section below.
+
+**What did not help** (one to three runs each): three, two or six batches at once instead of four, batches of 20,000 trades, no row IDs, and no index deduplication. Splitting batches by partition used about 15% less CPU per row, but was not faster.
+
+### The round before: the matching thread, with the simulated participants
 
 **Before** is commit `8cf5d6d`. Alternating, six runs per version for the full load, five for everything else unless noted. Unlike in earlier rounds the tests are part of the repository: `--flow` and `--system`.
 
@@ -104,7 +172,7 @@ What made the difference:
 
 **What did not help:** sorting each batch by symbol before it goes to PostgreSQL (607,000–618,000 rows/s before, 582,000–615,000 after, four runs each) and the "C" collation for the index on symbol and time (580,000–628,000). PostgreSQL remains the largest user of the four CPUs in the whole system and the next limit.
 
-### The round before: rare delays, start-up and long runs
+### Two rounds before: rare delays, start-up and long runs
 
 **Before** is commit `1d5e816`. Five runs per version (ten for the whole system), alternating. The scripts are not part of the repository.
 
@@ -157,9 +225,9 @@ Measured by control group, PostgreSQL's files made up about 80% of the data wait
 
 **A full book.** (No longer the case: MarketMaker now simulates participants that cancel their orders.) MarketMaker never cancels, so its orders at the outer prices pile up. After about 45 s at 100,000 orders/s, or, by calculation, 7 minutes at the default load, the book holds its maximum of 500,000 orders, and about 12% of the orders are rejected from then on. The system keeps running, but this is a property of the generator to keep in mind.
 
-### Two rounds before: a smaller index on the time
+### Three rounds before: a smaller index on the time
 
-**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, three rounds before".
+**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, four rounds before".
 
 | | Metric | Before | After |
 | :--- | :--- | ---: | ---: |
@@ -193,7 +261,7 @@ What did not help, in one to three runs each: turning off index deduplication, t
 
 **What is left: the index on symbol and time.** Without it as well the whole system reached 791,000 orders/s (769,000–852,000, three runs), against 721,000 (681,000–732,000) in the neighbouring runs. Then every search by symbol reads the whole table, so it is kept.
 
-### All services, three rounds before
+### All services, four rounds before
 
 **Before** is commit `12ffb14`. Five runs per version, alternating. The scripts are not part of the repository.
 
@@ -606,7 +674,7 @@ The risk check mean is far above its median because one batch per run is very sl
 * The harness boots the Aspire AppHost in process, resolves the endpoints, runs the burst and shuts everything down. `BENCHMARK_MODE=true` keeps MarketMaker idle, uses Kafka and PostgreSQL without data volumes, and disables engine snapshots.
 * **50,000 orders** (25,000 trades, alternating buy and sell at one price) in a **median 1.84 s**: 37 µs of elapsed time per order.
 * Producing and flushing the orders took about 0.12 s of that.
-* **Trade → DB latency** is `InsertedAt - trade.Timestamp` read from PostgreSQL. `InsertedAt` is stamped by `clock_timestamp()` in the inserting statement, so it includes the `COPY` but not the commit flush. Under a burst this is mostly queueing time, so it says little about latency at a steady low rate.
+* **Trade → DB latency** is `InsertedAt - trade.Timestamp` read from PostgreSQL. `InsertedAt` was stamped by `clock_timestamp()` in the inserting statement, so it includes most of the `COPY` but not the commit flush. Under a burst this is mostly queueing time, so it says little about latency at a steady low rate.
 
 The pipeline includes delivery-confirmed offsets (`Acks.All` with idempotence), commit-then-publish to Redis and deterministic per-symbol partition keys.
 
