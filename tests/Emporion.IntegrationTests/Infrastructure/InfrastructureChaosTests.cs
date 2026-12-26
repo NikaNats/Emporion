@@ -345,7 +345,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false, "LogId,TradeId")]
+    [InlineData(false, "TradeId,LogId")]
     [InlineData(true, "Id")]
     public async Task OldTable_ShouldGetTheNaturalPrimaryKeyUnlessSomethingDependsOnTheOldOne(
         bool viewNeedsOldKey, string expectedKey)
