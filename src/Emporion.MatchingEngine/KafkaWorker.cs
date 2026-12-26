@@ -27,7 +27,7 @@ public sealed class KafkaWorker : BackgroundService
     private static readonly TimeSpan OffsetDrainIntervalTime = TimeSpan.FromMilliseconds(100);
 
     private readonly IConfiguration _config;
-    private readonly IConsumer<Ignore, OrderMessage> _consumer;
+    private readonly IConsumer<Ignore, OrderLogEntry> _consumer;
     private readonly bool _readHeaders;
     private readonly EngineWorker _engine;
     private readonly ILogger<KafkaWorker> _logger;
@@ -35,7 +35,7 @@ public sealed class KafkaWorker : BackgroundService
     public KafkaWorker(
         ILogger<KafkaWorker> logger,
         EngineWorker engine,
-        IConsumer<Ignore, OrderMessage> consumer,
+        IConsumer<Ignore, OrderLogEntry> consumer,
         IConfiguration config)
     {
         _readHeaders = KafkaTracing.IsEnabled(config);
@@ -94,7 +94,7 @@ public sealed class KafkaWorker : BackgroundService
     }
 
     private async Task StartConsumerLoopAsync(
-        IConsumer<Ignore, OrderMessage> consumer,
+        IConsumer<Ignore, OrderLogEntry> consumer,
         IReadOnlyList<TopicPartitionOffset> start,
         CancellationToken token)
     {
@@ -109,9 +109,9 @@ public sealed class KafkaWorker : BackgroundService
         }
 
         consumer.Assign(start);
-        using var reader = new KafkaLogReader<OrderMessage>(
+        using var reader = new KafkaLogReader<OrderLogEntry>(
             consumer,
-            new OrderMessageDeserializer(new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)])),
+            new OrderLogEntryDeserializer(new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)])),
             _readHeaders);
         if (!reader.IsNative) _logger.LogManagedConsume();
         _logger.LogConsumerLoopStarted();
@@ -153,11 +153,17 @@ public sealed class KafkaWorker : BackgroundService
                         {
                             nextOffsets[partition] = offset + 1;
 
-                            // The ticket is created in strict consumption order, before any shard can
-                            // process the order out of order.
-                            var order = ToQueuedOrder(in logged, windows[partition].Enqueue(offset));
-                            if (!_engine.TryEnqueue(in order))
-                                await _engine.EnqueueAsync(order, token).ConfigureAwait(false);
+                            // Tickets are created in strict consumption order, before any shard can
+                            // process an order out of order. The entry stays valid until the next read.
+                            var entry = logged.Value;
+                            var count = Math.Max(1, entry.Orders.Length); // a malformed message is one skip
+                            for (var i = 0; i < count; i++)
+                            {
+                                var ticket = windows[partition].Enqueue(offset, endsMessage: i == count - 1);
+                                var order = ToQueuedOrder(in logged, i, ticket);
+                                if (!_engine.TryEnqueue(in order))
+                                    await _engine.EnqueueAsync(order, token).ConfigureAwait(false);
+                            }
                         }
 
                         found = reader.TryRead(0, out logged);
@@ -239,12 +245,23 @@ public sealed class KafkaWorker : BackgroundService
     ///     Validates one order. Messages that cannot be executed are queued as skips, so their
     ///     offsets are stored only after all earlier orders were processed.
     /// </summary>
-    private QueuedOrder ToQueuedOrder(in LoggedMessage<OrderMessage> logged, DeliveryWatermarkTracker.OrderAckTicket ticket)
+    private QueuedOrder ToQueuedOrder(
+        in LoggedMessage<OrderLogEntry> logged, int index, DeliveryWatermarkTracker.OrderAckTicket ticket)
     {
-        ref readonly var order = ref logged.Value;
-        if (order.IsMalformed)
+        var orders = logged.Value.Orders;
+        if (orders.IsEmpty)
         {
             _logger.LogKafkaBadMessage(ticket.Window!.Partition, ticket.Offset);
+            return new QueuedOrder { Ticket = ticket };
+        }
+
+        ref readonly var order = ref orders[index];
+
+        // With several shards each instrument numbers its trades on its own, so the trades of two
+        // instruments in one message would get the same IDs.
+        if (index > 0 && !ReferenceEquals(order.Symbol, orders[0].Symbol) && order.Symbol != orders[0].Symbol)
+        {
+            _logger.LogKafkaInvalidOrder(order.Id, "All orders of a message must have the same symbol.");
             return new QueuedOrder { Ticket = ticket };
         }
 
@@ -270,7 +287,7 @@ public sealed class KafkaWorker : BackgroundService
         };
     }
 
-    private void DrainProcessedOffsets(IConsumer<Ignore, OrderMessage> consumer)
+    private void DrainProcessedOffsets(IConsumer<Ignore, OrderLogEntry> consumer)
     {
         // A single contiguous watermark covers every envelope (skip, cancel, rejection and
         // trade-producing orders), so no later offset can ever leapfrog an earlier one.

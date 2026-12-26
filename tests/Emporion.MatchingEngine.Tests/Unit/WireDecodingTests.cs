@@ -136,6 +136,82 @@ public class WireDecodingTests
         entry.Trades.IsEmpty.Should().BeTrue();
     }
 
+    [Fact]
+    public void OrderBatches_ShouldBeIdenticalToTheOfficialBytesAndReadBack()
+    {
+        var random = new Random(9);
+        var entry = new OrderLogEntry();
+        for (var i = 0; i < 2_000; i++)
+        {
+            var expected = new OrderBatch();
+            var buffer = new byte[64 * 1024];
+            var length = 0;
+            for (var count = random.Next(1, OrderLogEntry.MaxOrders + 1); count > 0; count--)
+            {
+                var order = RandomOrder(random);
+                if (random.Next(10) == 0) order.Symbol = new string('X', random.Next(30, 65)); // two bytes of length
+                expected.Orders.Add(order);
+
+                var symbol = System.Text.Encoding.UTF8.GetBytes(order.Symbol);
+                var target = buffer.AsSpan(length, OrderLogEntry.MaxAppendedSize(symbol.Length));
+                length += OrderLogEntry.Append(target, order, (long)order.CorrelationId, symbol);
+            }
+
+            Assert.True(buffer.AsSpan(0, length).SequenceEqual(expected.ToByteArray()));
+            entry.Decode(buffer.AsSpan(0, length), Symbols);
+            entry.Orders.Length.Should().Be(expected.Orders.Count);
+            for (var o = 0; o < expected.Orders.Count; o++) ShouldMatch(expected.Orders[o], entry.Orders[o]);
+        }
+    }
+
+    [Fact]
+    public void SingleOrdersOfEarlierVersions_ShouldStillBeReadable()
+    {
+        var random = new Random(10);
+        var entry = new OrderLogEntry();
+        for (var i = 0; i < 5_000; i++)
+        {
+            var expected = RandomOrder(random);
+            expected.Quantity = 1; // never empty
+            entry.Decode(expected.ToByteArray(), Symbols);
+
+            entry.Orders.Length.Should().Be(1);
+            ShouldMatch(expected, entry.Orders[0]);
+        }
+    }
+
+    [Fact]
+    public void DamagedOrderBatch_ShouldNotLeaveSomeOfItsOrders()
+    {
+        var order = new SubmitOrderRequest { Id = 1, Symbol = "EURUSD" };
+        var bytes = new OrderBatch { Orders = { order, order } }.ToByteArray();
+        var entry = new OrderLogEntry();
+
+        // Cut off anywhere but between the two, which is a valid message with one order.
+        for (var length = 0; length <= bytes.Length; length++)
+        {
+            entry.Decode(bytes.AsSpan(0, length), Symbols);
+            entry.Orders.Length.Should().Be(
+                length == bytes.Length ? 2 : length == bytes.Length / 2 ? 1 : 0, "{0} bytes were left", length);
+        }
+    }
+
+    [Fact]
+    public void OrderBatch_WithMoreOrdersThanAllowed_ShouldBeRejected()
+    {
+        var batch = new OrderBatch();
+        for (var i = 1; i <= OrderLogEntry.MaxOrders; i++)
+            batch.Orders.Add(new SubmitOrderRequest { Id = i, Symbol = "EURUSD" });
+        var entry = new OrderLogEntry();
+
+        entry.Decode(batch.ToByteArray(), Symbols);
+        entry.Orders.Length.Should().Be(OrderLogEntry.MaxOrders);
+
+        batch.Orders.Add(new SubmitOrderRequest { Id = 1000, Symbol = "EURUSD" });
+        entry.Decode(batch.ToByteArray(), Symbols);
+        entry.Orders.IsEmpty.Should().BeTrue();
+    }
+
     private static void ShouldMatch(TradeExecuted expected, in TradeMessage actual)
         => (actual.Id, actual.LogId, actual.MakerOrderId, actual.TakerOrderId, actual.MakerAccountId,
                 actual.TakerAccountId, actual.Price, actual.Quantity, actual.Timestamp, actual.Symbol)
@@ -213,6 +289,29 @@ public class WireDecodingTests
 
         var overflow = () => TradeIdentity.Create(0, TradeIdentity.MaxOffset + 1, 0);
         overflow.Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public void TradeIds_OfAMessageWithVeryManyTrades_ShouldStayUniqueAndRefuseToOverflow()
+    {
+        const int first = TradeIdentity.MaxFillsPerOrder;
+        const int last = TradeIdentity.MaxFillsPerMessage - 1;
+        int[] partitions = [0, 1, TradeIdentity.MaxPartitions - 1];
+        long[] offsets = [0, 1, TradeIdentity.MaxWideOffset];
+        int[] fills = [0, first - 1, first, first + 1, last];
+
+        (from partition in partitions from offset in offsets from fill in fills
+                select TradeIdentity.Create(partition, offset, fill))
+            .Should().OnlyHaveUniqueItems();
+        TradeIdentity.Create(0, 0, first).Should().BeNegative("it must differ from the first trade of the next message");
+
+        Action[] overflows =
+        [
+            () => TradeIdentity.Create(0, 0, last + 1), () => TradeIdentity.Create(0, 0, -1),
+            () => TradeIdentity.Create(0, TradeIdentity.MaxWideOffset + 1, first),
+            () => TradeIdentity.Create(TradeIdentity.MaxPartitions, 0, first), () => TradeIdentity.Create(0, -1, 0)
+        ];
+        foreach (var overflow in overflows) overflow.Should().Throw<InvalidOperationException>();
     }
 
     [Fact]

@@ -219,7 +219,7 @@ public class EngineRestartTests : IAsyncLifetime
     private sealed class RunningEngine : IAsyncDisposable
     {
         private readonly KafkaTradePublisher _trades;
-        private readonly IConsumer<Ignore, OrderMessage> _consumer;
+        private readonly IConsumer<Ignore, OrderLogEntry> _consumer;
         private readonly KafkaOrderProducer _orders;
         private readonly KafkaWorker _worker;
 
@@ -228,14 +228,14 @@ public class EngineRestartTests : IAsyncLifetime
             _trades = new KafkaTradePublisher(
                 new ProducerConfig { BootstrapServers = bootstrap, Acks = Acks.All, EnableIdempotence = true },
                 NullLogger<KafkaTradePublisher>.Instance);
-            _consumer = new ConsumerBuilder<Ignore, OrderMessage>(new ConsumerConfig
+            _consumer = new ConsumerBuilder<Ignore, OrderLogEntry>(new ConsumerConfig
             {
                 BootstrapServers = bootstrap,
                 GroupId = "matching-engine",
                 AutoOffsetReset = AutoOffsetReset.Error,
                 EnableAutoCommit = true,
                 EnableAutoOffsetStore = false
-            }.ApplyHighThroughputFetch()).SetValueDeserializer(new OrderMessageDeserializer(new SymbolCache())).Build();
+            }.ApplyHighThroughputFetch()).SetValueDeserializer(new OrderLogEntryDeserializer(new SymbolCache())).Build();
             _orders = new KafkaOrderProducer(
                 new ProducerConfig { BootstrapServers = bootstrap, LingerMs = 0 },
                 NullLogger<KafkaOrderProducer>.Instance);
@@ -249,8 +249,8 @@ public class EngineRestartTests : IAsyncLifetime
             });
 
             OrderLog = new KafkaOrderLog(Engine, _orders, NullLogger<KafkaOrderLog>.Instance);
-            using (var reader = new KafkaLogReader<OrderMessage>(
-                       _consumer, new OrderMessageDeserializer(new SymbolCache()), readHeaders: false))
+            using (var reader = new KafkaLogReader<OrderLogEntry>(
+                       _consumer, new OrderLogEntryDeserializer(new SymbolCache()), readHeaders: false))
                 NativeReads = reader.IsNative;
 
             var configuration = new ConfigurationBuilder()

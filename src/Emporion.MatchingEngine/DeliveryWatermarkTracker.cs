@@ -36,8 +36,12 @@ public sealed class DeliveryWatermarkTracker
         /// <summary>Kafka offset of the order, or -1 for an order that did not come from Kafka.</summary>
         internal long Offset;
 
-        internal OrderAckTicket(PartitionWindow? window, long seq, long offset)
+        /// <summary>False if the same Kafka message holds further orders.</summary>
+        internal bool EndsMessage;
+
+        internal OrderAckTicket(PartitionWindow? window, long seq, long offset, bool endsMessage)
         {
+            EndsMessage = endsMessage;
             Window = window;
             Seq = seq;
             Offset = offset;
@@ -51,11 +55,12 @@ public sealed class DeliveryWatermarkTracker
         {
             Seq = ticket.Seq;
             Offset = ticket.Offset;
+            EndsMessage = ticket.EndsMessage;
             if (!ReferenceEquals(Window, ticket.Window)) Window = ticket.Window;
         }
 
         /// <summary>The order is processed and caused this many trades, some of which may be confirmed already.</summary>
-        public readonly void Seal(int trades = 0) => Window?.Seal(Seq, Offset, trades);
+        public readonly void Seal(int trades = 0) => Window?.Seal(Seq, EndsMessage ? Offset : Offset - 1, trades);
 
         public readonly void MarkTradeDelivered(bool isError) => Window?.MarkTradeDelivered(Seq, isError);
     }
@@ -140,18 +145,21 @@ public sealed class DeliveryWatermarkTracker
             }
         }
 
-        /// <summary>Only one thread at a time may add entries.</summary>
+        /// <summary>
+        ///     Only one thread at a time may add entries. Kafka's offsets count messages, so a message is
+        ///     only done with its last order: the ones before it stand for the previous offset.
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public OrderAckTicket Enqueue(long offset)
+        public OrderAckTicket Enqueue(long offset, bool endsMessage = true)
         {
             var seq = _positions.Tail;
             if ((seq & (ChunkSize - 1)) == 0) AddChunk(seq);
 
             ref var entry = ref Entry(seq);
-            entry.Offset = offset;
+            entry.Offset = endsMessage ? offset : offset - 1;
             entry.Pending = TicketEntry.Unsealed;
             Volatile.Write(ref _positions.Tail, seq + 1);
-            return new OrderAckTicket(this, seq, offset);
+            return new OrderAckTicket(this, seq, offset, endsMessage);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

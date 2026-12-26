@@ -4,13 +4,18 @@ using FluentAssertions;
 
 namespace Emporion.MatchingEngine.Tests.Stress;
 
+/// <summary>Tests that measure time. They run on their own, after the ones that share the CPU.</summary>
+[CollectionDefinition(nameof(TimingTests), DisableParallelization = true)]
+public class TimingTests;
+
+[Collection(nameof(TimingTests))]
 public class MatchingPerformanceTests
 {
     [Fact]
     public void OrderBook_500ThousandFills_ShouldProcessUnder200Milliseconds()
     {
-        // Best of up to 10 fresh books. Other tests and other programs compete for the CPU and its
-        // cache, so single measurements vary a lot; the matching core must be capable of the target.
+        // Best of up to 10 fresh books. Other programs compete for the CPU and its cache, so
+        // single measurements vary a lot; the matching core must be capable of the target.
 #if DEBUG
         // Debug builds keep OrderPool.Debug.Assert bounds/double-free guards in the hot path.
         const int thresholdMs = 400;

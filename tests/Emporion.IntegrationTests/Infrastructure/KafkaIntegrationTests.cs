@@ -73,39 +73,44 @@ public class KafkaIntegrationTests : IAsyncLifetime
 
         var consumeResult = consumer.Consume(TimeSpan.FromSeconds(10));
 
-        // Assert: Verify Kafka contains valid Protobuf SubmitOrderRequest with OrderId Key
+        // Assert: Verify Kafka contains valid Protobuf order batches
         consumeResult.Should().NotBeNull("MarketMaker should produce order messages to Kafka");
         consumeResult.Message.Key.Should().BeGreaterThan(0, "Kafka message key should contain valid OrderId");
         consumeResult.Message.Value.Should().NotBeNull();
-
-        var orderRequest = SubmitOrderRequest.Parser.ParseFrom(consumeResult.Message.Value);
 
         // The participants trade all instruments, so the first message can belong to any of them.
         var symbols = new[] { "EURUSD", "USDJPY", "BTCUSD" };
         var ids = new HashSet<long>();
         var partitions = new Dictionary<string, Partition>();
         var cancels = 0;
-        for (var i = 0; i < 5_000; i++)
+        for (var count = 0; count < 5_000;)
         {
-            var order = SubmitOrderRequest.Parser.ParseFrom(consumeResult.Message.Value);
-            order.Symbol.Should().BeOneOf(symbols);
-            consumeResult.Message.Key.Should().Be(KafkaPartitioning.GetSymbolKey(order.Symbol));
-            partitions.TryAdd(order.Symbol, consumeResult.Partition);
-            consumeResult.Partition.Should().Be(partitions[order.Symbol]);
+            var orders = OrderBatch.Parser.ParseFrom(consumeResult.Message.Value).Orders;
+            orders.Count.Should().BeInRange(1, OrderLogEntry.MaxOrders);
+            orders.Select(o => o.Symbol).Distinct().Should().ContainSingle("the engine skips orders of another symbol");
+            count += orders.Count;
 
-            if (order.Action == OrderAction.Cancel)
+            foreach (var order in orders)
             {
-                ids.Should().Contain(order.Id, "an order is always sent before its cancel");
-                cancels++;
-            }
-            else
-            {
-                // Orders are handed over in batches of reused memory: each must still arrive as itself.
-                ids.Add(order.Id).Should().BeTrue();
-                order.Side.Should().BeOneOf(1, 2); // 1 = Buy, 2 = Sell
-                order.Quantity.Should().BePositive();
-                order.AccountId.Should().BePositive();
-                if (order.OrderType != OrderType.Market) order.Price.Should().BePositive();
+                order.Symbol.Should().BeOneOf(symbols);
+                consumeResult.Message.Key.Should().Be(KafkaPartitioning.GetSymbolKey(order.Symbol));
+                partitions.TryAdd(order.Symbol, consumeResult.Partition);
+                consumeResult.Partition.Should().Be(partitions[order.Symbol]);
+
+                if (order.Action == OrderAction.Cancel)
+                {
+                    ids.Should().Contain(order.Id, "an order is always sent before its cancel");
+                    cancels++;
+                }
+                else
+                {
+                    // Orders are handed over in batches of reused memory: each must still arrive as itself.
+                    ids.Add(order.Id).Should().BeTrue();
+                    order.Side.Should().BeOneOf(1, 2); // 1 = Buy, 2 = Sell
+                    order.Quantity.Should().BePositive();
+                    order.AccountId.Should().BePositive();
+                    if (order.OrderType != OrderType.Market) order.Price.Should().BePositive();
+                }
             }
 
             consumeResult = consumer.Consume(TimeSpan.FromSeconds(10));

@@ -27,6 +27,27 @@ public class DeliveryWatermarkTrackerTests
     }
 
     [Fact]
+    public void MessageWithSeveralOrders_ShouldOnlyBeDoneWithItsLastOrder()
+    {
+        var tracker = new DeliveryWatermarkTracker();
+        var window = tracker.WindowFor(Partition);
+        tracker.CreateTicket(new TopicPartitionOffset(Partition, 6)).Seal();
+        var first = window.Enqueue(7, endsMessage: false);
+        var second = window.Enqueue(7, endsMessage: false);
+        var last = window.Enqueue(7);
+
+        first.Seal();
+        second.Seal(trades: 1);
+        tracker.ReadyOffsets[Partition].Should().Be(6, "message 7 would be lost otherwise");
+
+        last.Seal();
+        tracker.ReadyOffsets[Partition].Should().Be(6, "a trade of the second order is still outstanding");
+
+        second.MarkTradeDelivered(isError: false);
+        tracker.ReadyOffsets[Partition].Should().Be(7);
+    }
+
+    [Fact]
     public void FaultedDelivery_ShouldNeverReleaseOffset()
     {
         var tracker = new DeliveryWatermarkTracker();

@@ -59,10 +59,10 @@ internal sealed class KafkaTradePublisher(ProducerConfig config, ILogger<KafkaTr
         _unused.Enqueue(trades);
     }
 
-    protected override void OnRefused(nint opaque, ErrorCode error)
+    protected override void OnRefused(in Message message, ErrorCode error)
     {
         logger.LogTradeProduceError(new Error(error).Reason);
-        Report(opaque, isError: true);
+        Report(message.Opaque, isError: true);
     }
 
     protected override unsafe void OnDeliveryReports(ReadOnlySpan<nint> messages)

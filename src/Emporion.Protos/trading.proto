@@ -46,6 +46,14 @@ message SubmitOrderRequest {
   OrderType order_type = 8;
   // Set by the engine's gRPC endpoint to route the acknowledgement; client values are overwritten.
   fixed64 correlation_id = 9;
+  reserved 15;  // Tells an OrderBatch from a single order, see there
+}
+
+// A message of the topic "orders": up to 128 orders and cancels of one instrument, executed in this
+// sequence. A single SubmitOrderRequest is accepted as well. Its first field is never number 15, so the
+// first byte of a message tells which of the two it is. Fields that are added here need higher numbers.
+message OrderBatch {
+  repeated SubmitOrderRequest orders = 15;
 }
 
 message OrderExecutionAck {
@@ -69,8 +77,9 @@ message SubmitOrderResponse {
 }
 
 message TradeExecuted {
-  // Position of the trade in the order log: orders partition (8 bits), offset (41), fill (14).
-  // Replaying an order produces the same id. Unique together with log_id.
+  // Position of the trade in the order log: orders partition (8 bits), offset of the message (41), number
+  // of the trade within the message (14). Numbers from 16,384 on do not fit; those ids are negative and
+  // have 34 and 21 bits instead. Replaying an order produces the same id. Unique together with log_id.
   int64 id = 1;
   int64 maker_order_id = 2;
   int64 taker_order_id = 3;
