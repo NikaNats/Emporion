@@ -57,19 +57,28 @@ public class KafkaOrderProducerTests
             BootstrapServers = bootstrap, GroupId = "order-check", AutoOffsetReset = AutoOffsetReset.Earliest
         }).Build();
         consumer.Subscribe("orders");
-        for (var i = 0; i < count; i++)
+        int received = 0, messages = 0;
+        for (; received < count; messages++)
         {
             var result = consumer.Consume(WaitLimit);
             Assert.NotNull(result);
             Assert.Equal(KafkaPartitioning.GetSymbolKey("EURUSD"), result.Message.Key);
 
-            var expected = Order(i);
-            expected.CorrelationId = (ulong)i + 1;
-            Assert.Equal(expected, SubmitOrderRequest.Parser.ParseFrom(result.Message.Value));
+            // The trace is a header, so the traced order is alone in its message.
+            var orders = OrderBatch.Parser.ParseFrom(result.Message.Value).Orders;
+            var isTraced = received == tracedOrder;
+            if (isTraced) Assert.Single(orders);
             Assert.Equal(
-                i == tracedOrder ? activity.TraceId : default, KafkaTracing.Extract(result.Message.Headers).TraceId);
+                isTraced ? activity.TraceId : default, KafkaTracing.Extract(result.Message.Headers).TraceId);
+            foreach (var order in orders)
+            {
+                var expected = Order(received++);
+                expected.CorrelationId = (ulong)received;
+                Assert.Equal(expected, order);
+            }
         }
 
+        messages.Should().BeLessThan(count / 20, "consecutive orders of an instrument share a message");
         consumer.Close();
         failures.Should().Be(0);
     }

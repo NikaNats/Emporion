@@ -16,7 +16,7 @@ var authEnabled = builder.AddEmporionJwtAuthentication();
 builder.AddEmporionRateLimiting();
 
 // 1. Order log consumer. KafkaWorker assigns the partitions and start offsets itself.
-builder.AddKafkaConsumer<Ignore, OrderMessage>("kafka", settings =>
+builder.AddKafkaConsumer<Ignore, OrderLogEntry>("kafka", settings =>
 {
     // It builds a producer from these consumer settings, which Kafka rejects. See AddEmporionKafkaCheck.
     settings.DisableHealthChecks = true;
@@ -32,7 +32,7 @@ builder.AddKafkaConsumer<Ignore, OrderMessage>("kafka", settings =>
     settings.Config.ApiVersionRequestTimeoutMs = 10000;
     settings.Config.ApplyKafkaSecurity(builder.Configuration);
 }, consumerBuilder => consumerBuilder.SetValueDeserializer(
-    new OrderMessageDeserializer(new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)]))));
+    new OrderLogEntryDeserializer(new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)]))));
 
 // 2. Executed trades
 builder.Services.AddSingleton(sp => new KafkaTradePublisher(

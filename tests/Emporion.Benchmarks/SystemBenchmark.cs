@@ -31,7 +31,7 @@ internal sealed class SystemBenchmark : IDisposable
     private readonly string _redis;
     private readonly string _services;
     private readonly IAdminClient _admin;
-    private readonly IConsumer<Ignore, Ignore> _consumer;
+    private readonly IConsumer<Ignore, byte[]> _consumer;
     private readonly string _snapshots = Directory.CreateTempSubdirectory("emporion-benchmark-").FullName;
 
     private SystemBenchmark(string kafka, string postgres, string redis)
@@ -42,7 +42,7 @@ internal sealed class SystemBenchmark : IDisposable
         _services = Environment.GetEnvironmentVariable("EMPORION_SERVICES") ??
                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../src"));
         _admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = kafka }).Build();
-        _consumer = new ConsumerBuilder<Ignore, Ignore>(new ConsumerConfig
+        _consumer = new ConsumerBuilder<Ignore, byte[]>(new ConsumerConfig
         {
             BootstrapServers = kafka, GroupId = "benchmark"
         }).Build();
@@ -141,9 +141,9 @@ internal sealed class SystemBenchmark : IDisposable
         await Task.Delay(TimeSpan.FromSeconds(warmUpSeconds)).ConfigureAwait(false);
         Service[] services = [maker, engine, processor];
         foreach (var service in services) service.Mark();
-        var sentBefore = CountMessages("orders");
+        var before = HighWatermarks("orders");
         await Task.Delay(TimeSpan.FromSeconds(seconds)).ConfigureAwait(false);
-        var sent = (CountMessages("orders") - sentBefore) / seconds;
+        var after = HighWatermarks("orders");
         var usage = string.Join(", ", services.Select(s => s.UsageSinceMark(seconds)));
 
         const string window = $"""
@@ -165,6 +165,7 @@ internal sealed class SystemBenchmark : IDisposable
             latencies.Add($"{name} p50/p99/p99.9 {values[0]:F2} / {values[1]:F2} / {values[2]:F2} ms");
         }
 
+        var sent = CountOrders(before, after) / seconds;
         var trades = await QueryAsync($"SELECT count(*)::float8 {window}").ConfigureAwait(false) / seconds;
         Console.WriteLine($"{sent,9:N0} messages/s: {string.Join(", ", latencies)}, {trades:N0} trades/s; {usage}");
         maker.Dispose();
@@ -226,9 +227,36 @@ internal sealed class SystemBenchmark : IDisposable
         return messages * ((double)(total - first) / total) / Stopwatch.GetElapsedTime(start, end).TotalSeconds;
     }
 
-    private long CountMessages(string topic)
-        => Enumerable.Range(0, 6).Sum(p =>
-            _consumer.QueryWatermarkOffsets(new TopicPartition(topic, p), TimeSpan.FromSeconds(10)).High.Value);
+    private long CountMessages(string topic) => HighWatermarks(topic).Sum();
+
+    private long[] HighWatermarks(string topic)
+        => [.. Enumerable.Range(0, 6).Select(p =>
+            _consumer.QueryWatermarkOffsets(new TopicPartition(topic, p), TimeSpan.FromSeconds(10)).High.Value)];
+
+    /// <summary>A message can hold several orders, so they are read once nothing is measured any more.</summary>
+    private long CountOrders(long[] from, long[] to)
+    {
+        var entry = new OrderLogEntry();
+        var symbols = new SymbolCache();
+        var orders = 0L;
+        for (var partition = 0; partition < from.Length; partition++)
+        {
+            if (from[partition] == to[partition]) continue;
+
+            _consumer.Assign(new TopicPartitionOffset("orders", partition, from[partition]));
+            long next;
+            do
+            {
+                var message = _consumer.Consume(TimeSpan.FromSeconds(10)) ?? throw new TimeoutException("Orders cannot be read.");
+                entry.Decode(message.Message.Value, symbols);
+                orders += entry.Orders.Length;
+                next = message.Offset.Value + 1;
+            } while (next < to[partition]);
+        }
+
+        _consumer.Unassign();
+        return orders;
+    }
 
     private Service StartEngine() => Start("MatchingEngine", ("Engine__SnapshotDirectory", _snapshots));
 

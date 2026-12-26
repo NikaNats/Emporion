@@ -66,6 +66,21 @@ public sealed class EngineWorker : BackgroundService
         public InstrumentConfig? CurrentInstrument;
         public DeliveryWatermarkTracker.OrderAckTicket CurrentTicket;
         public int CurrentFills;
+
+        // The message of the order log that is being processed. Its trades are numbered consecutively.
+        public DeliveryWatermarkTracker.PartitionWindow? MessageWindow;
+        public long MessageOffset = -1;
+        public int MessageFills;
+
+        /// <summary>
+        ///     The books contain a part of a message. They must not be saved in this state, because after a
+        ///     restart the message can only be read as a whole.
+        /// </summary>
+        public bool IsWithinMessage;
+
+        /// <summary>It is time to see if a snapshot is due, as soon as the message ends.</summary>
+        public bool CheckSnapshot;
+
         public long CurrentFilledQuantity;
         public long CurrentTimestamp;
         public List<long>? CurrentSelfTradeCancels;
@@ -590,7 +605,8 @@ public sealed class EngineWorker : BackgroundService
         try
         {
             // A faulted core may have left a book half-updated: never persist it.
-            if (!faulted && _sourceVerified && _enableSnapshot)
+            // The same goes for a message that was only read in part; the last snapshot then stays valid.
+            if (!faulted && !shard.IsWithinMessage && _sourceVerified && _enableSnapshot)
             {
                 // The state only gets newer from here, so a capture in progress is given up.
                 _snapshotCapture = null;
@@ -628,6 +644,18 @@ public sealed class EngineWorker : BackgroundService
             throw new InvalidOperationException(
                 "Halting engine due to permanent Kafka trade delivery failure.");
 
+        if (ticket.Offset >= 0)
+        {
+            if (ticket.Offset != shard.MessageOffset || ticket.Window != shard.MessageWindow)
+            {
+                shard.MessageOffset = ticket.Offset;
+                shard.MessageWindow = ticket.Window;
+                shard.MessageFills = 0;
+            }
+
+            shard.IsWithinMessage = !ticket.EndsMessage;
+        }
+
         shard.CurrentFills = 0;
         if (queued.Action == QueuedAction.New)
             ProcessNewOrder(in queued, shard, activity, in ticket);
@@ -643,7 +671,12 @@ public sealed class EngineWorker : BackgroundService
         // Cancels and skips count too: they change the book or the replay position.
         if ((++shard.EnvelopesSinceSnapshot & SnapshotClockCheckMask) == 0 ||
             shard.EnvelopesSinceSnapshot >= SnapshotIntervalOrders)
+            shard.CheckSnapshot = true;
+        if (shard.CheckSnapshot && !shard.IsWithinMessage)
+        {
+            shard.CheckSnapshot = false;
             SnapshotIfDue(shard);
+        }
     }
 
     private void ProcessCancel(in QueuedOrder queued, MatchingShard shard)
@@ -771,7 +804,7 @@ public sealed class EngineWorker : BackgroundService
         var message = new TradeMessage
         {
             Id = isLogged
-                ? TradeIdentity.Create(ticket.Window!.Partition, ticket.Offset, fill)
+                ? TradeIdentity.Create(ticket.Window!.Partition, ticket.Offset, shard.MessageFills++)
                 : _tradeIdGenerator?.NextId() ?? Interlocked.Increment(ref _nextTradeId),
             LogId = isLogged ? Volatile.Read(ref _logId) : 0,
             MakerAccountId = trade.MakerAccountId,
@@ -789,6 +822,7 @@ public sealed class EngineWorker : BackgroundService
     private void SnapshotIfDue(MatchingShard shard)
     {
         if (!_enableSnapshot || _snapshotCapture is not null || !_snapshotWrite.IsCompleted) return;
+        if (shard.IsWithinMessage) return; // checked again at its end
         if (shard.EnvelopesSinceSnapshot == 0 && !_snapshotRetryNeeded) return;
 
         if (shard.EnvelopesSinceSnapshot >= SnapshotIntervalOrders ||

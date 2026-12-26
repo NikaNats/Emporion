@@ -41,8 +41,8 @@ internal abstract unsafe class NativeProducer : IDisposable
     /// <summary>Called on the event thread. The messages are only valid during the call.</summary>
     protected abstract void OnDeliveryReports(ReadOnlySpan<nint> messages);
 
-    /// <summary>The client did not accept this message, so it will not be sent.</summary>
-    protected abstract void OnRefused(nint opaque, ErrorCode error);
+    /// <summary>The client did not accept this message, so it will not be sent. It is only valid during the call.</summary>
+    protected abstract void OnRefused(in Message message, ErrorCode error);
 
     /// <summary>Waits until every message was delivered or has failed.</summary>
     protected bool TryFlush(TimeSpan timeout)
@@ -137,6 +137,97 @@ internal abstract unsafe class NativeProducer : IDisposable
         DestroyClient(_client);
     }
 
+    /// <summary>
+    ///     Items that are encoded in place and may follow each other in one message. Consecutive items with
+    ///     the same key share a message, which saves the client, the broker and the readers most of their
+    ///     work. Not thread-safe.
+    /// </summary>
+    /// <param name="producer">Sends the messages.</param>
+    /// <param name="maxItems">Items per message.</param>
+    protected sealed class SharedMessages(NativeProducer producer, int maxItems)
+    {
+        private const int MaxValueSize = 8 * 1024 - sizeof(long);
+
+        private struct OpenMessage
+        {
+            public long Key;
+            public int Position;
+            public int Size;
+            public int Items;
+        }
+
+        private readonly Batch _batch = new(producer, capacity: 64, MaxValueSize);
+
+        // The newest message of every key, which takes further items. There are only a few.
+        private OpenMessage[] _open = new OpenMessage[8];
+        private int _openCount;
+        private int _current;
+        private long _currentKey;
+        private Activity? _currentActivity;
+
+        /// <summary>Where the next item has to be written before <see cref="Commit" />.</summary>
+        /// <param name="key">Decides the partition.</param>
+        /// <param name="maxSize">Bytes the item needs at most.</param>
+        /// <param name="activity">Sent along if it is sampled. It is a header, so the item gets a message of its own.</param>
+        public Span<byte> Next(long key, int maxSize, Activity? activity)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(maxSize, MaxValueSize);
+            if (activity is { Recorded: true })
+            {
+                Flush(); // earlier items go first
+                _currentKey = key;
+                _currentActivity = activity;
+                return _batch.NextValue;
+            }
+
+            _current = FindMessage(key, maxSize);
+            ref readonly var message = ref _open[_current];
+            return _batch.ValueOf(message.Position)[message.Size..];
+        }
+
+        /// <summary>Accepts the item. It may be held back until <see cref="Flush" />.</summary>
+        /// <param name="size">Bytes that were written.</param>
+        public void Commit(int size)
+        {
+            if (_currentActivity is { } activity)
+            {
+                _currentActivity = null;
+                _batch.Add(_currentKey, size, 0, activity);
+                return;
+            }
+
+            ref var message = ref _open[_current];
+            message.Size += size;
+            message.Items++;
+            _batch.Resize(message.Position, message.Size);
+        }
+
+        public void Flush()
+        {
+            _openCount = 0;
+            _batch.Flush();
+        }
+
+        private int FindMessage(long key, int size)
+        {
+            var index = 0;
+            while (index < _openCount && _open[index].Key != key) index++;
+            if (index < _openCount && _open[index].Items < maxItems && MaxValueSize - _open[index].Size >= size)
+                return index;
+
+            if (_batch.IsFull)
+            {
+                Flush();
+                index = 0;
+            }
+
+            if (index == _open.Length) Array.Resize(ref _open, index * 2);
+            if (index == _openCount) _openCount++;
+            _open[index] = new OpenMessage { Key = key, Position = _batch.Reserve(key, 0) };
+            return index;
+        }
+    }
+
     /// <summary>Messages that are encoded in place and handed over together. Not thread-safe.</summary>
     protected sealed class Batch
     {
@@ -158,7 +249,7 @@ internal abstract unsafe class NativeProducer : IDisposable
         ///     sender, so a busy writer needs large ones.
         /// </param>
         /// <param name="maxValueSize">Longest value that fits.</param>
-        public Batch(NativeProducer producer, int capacity = 4096, int maxValueSize = 256 - KeySize)
+        public Batch(NativeProducer producer, int capacity, int maxValueSize)
         {
             _producer = producer;
             _slotSize = KeySize + maxValueSize;
@@ -226,7 +317,7 @@ internal abstract unsafe class NativeProducer : IDisposable
 
             foreach (ref readonly var message in _messages.AsSpan(0, count))
                 if (message.Error != ErrorCode.NoError)
-                    _producer.OnRefused(message.Opaque, message.Error);
+                    _producer.OnRefused(in message, message.Error);
         }
 
         /// <summary>Batches cannot carry headers, so the few sampled messages are sent one by one.</summary>
@@ -256,7 +347,7 @@ internal abstract unsafe class NativeProducer : IDisposable
                 var error = Produce(_producer._client, arguments, (nuint)count);
                 if (error == 0) return;
 
-                _producer.OnRefused(message.Opaque, GetErrorCode(error));
+                _producer.OnRefused(in message, GetErrorCode(error));
                 DestroyError(error);
             }
             finally

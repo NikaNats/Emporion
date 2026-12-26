@@ -315,4 +315,110 @@ public class EngineSnapshotTests
         second.Select(t => (t.LogId, t.Id, t.MakerOrderId, t.TakerOrderId, t.Price, t.Quantity))
             .Should().Equal(first.Select(t => (t.LogId, t.Id, t.MakerOrderId, t.TakerOrderId, t.Price, t.Quantity)));
     }
+
+    /// <summary>Queues orders the way they are read from the log: several per message.</summary>
+    private static async Task EnqueueMessageAsync(EngineWorker engine, long offset, bool isComplete, params Order[] orders)
+    {
+        var window = engine.WatermarkTracker.WindowFor(Orders);
+        for (var i = 0; i < orders.Length; i++)
+            await engine.EnqueueOrderAsync(
+                new OrderEnvelope(orders[i], new TopicPartitionOffset(Orders, offset),
+                    Ticket: window.Enqueue(offset, endsMessage: isComplete && i == orders.Length - 1)),
+                TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task ReplayOfMessagesWithSeveralOrders_ShouldProduceIdenticalTrades()
+    {
+        async Task<List<TradeExecuted>> RunAsync()
+        {
+            using var directory = new TempDirectory();
+            var producer = new FakeTradeProducer { Trades = new() };
+            using var engine = CreateEngine(producer, Options(directory, verify: true), enableSnapshot: true);
+            engine.PrepareReplay("topic-a", Log(0, 100));
+            await engine.StartAsync(CancellationToken.None);
+            var random = new Random(8);
+            var id = 0;
+            for (var offset = 0; offset < 100; offset++)
+                await EnqueueMessageAsync(engine, offset, isComplete: true, [
+                    .. Enumerable.Range(0, random.Next(1, 20)).Select(_ => new Order(
+                        ++id, (OrderSide)random.Next(1, 3), random.Next(98, 103), random.Next(1, 50),
+                        accountId: random.Next(1, 20), symbol: "EURUSD"))
+                ]);
+            await engine.StopAsync(CancellationToken.None);
+            return [.. producer.Trades];
+        }
+
+        var first = await RunAsync();
+        var second = await RunAsync();
+
+        first.Should().NotBeEmpty();
+        first.Select(t => t.Id).Should().OnlyHaveUniqueItems();
+        second.Select(t => (t.LogId, t.Id, t.MakerOrderId, t.TakerOrderId, t.Price, t.Quantity))
+            .Should().Equal(first.Select(t => (t.LogId, t.Id, t.MakerOrderId, t.TakerOrderId, t.Price, t.Quantity)));
+    }
+
+    [Fact]
+    public async Task TradesOfAMessage_ShouldBeNumberedAcrossItsOrders()
+    {
+        var producer = new FakeTradeProducer { Trades = new() };
+        using var directory = new TempDirectory();
+        using var engine = CreateEngine(producer, Options(directory, verify: true), enableSnapshot: true);
+        engine.PrepareReplay("topic-a", Log(0, 2));
+        await engine.StartAsync(CancellationToken.None);
+
+        await EnqueueMessageAsync(engine, 0, isComplete: true,
+            new Order(1, OrderSide.Sell, 100, 30, accountId: 7, symbol: "EURUSD"),
+            new Order(2, OrderSide.Buy, 100, 10, accountId: 8, symbol: "EURUSD"),
+            new Order(3, OrderSide.Buy, 100, 10, accountId: 8, symbol: "EURUSD"));
+        await EnqueueMessageAsync(engine, 1, isComplete: true,
+            new Order(4, OrderSide.Buy, 100, 10, accountId: 8, symbol: "EURUSD"));
+        await engine.StopAsync(CancellationToken.None);
+
+        producer.Trades.Select(t => t.Id).Should().Equal(
+            TradeIdentity.Create(0, 0, 0), TradeIdentity.Create(0, 0, 1), TradeIdentity.Create(0, 1, 0));
+    }
+
+    [Fact]
+    public async Task Snapshot_ShouldWaitForTheEndOfAMessage()
+    {
+        using var directory = new TempDirectory();
+        using var engine = CreateEngine(new FakeTradeProducer(),
+            Options(directory, TimeSpan.FromMilliseconds(20)), enableSnapshot: true);
+        await engine.StartAsync(CancellationToken.None);
+
+        await EnqueueMessageAsync(engine, 0, isComplete: false, RestingSell);
+        await WaitUntilAsync(() => engine.OrdersProcessed == 1, "the first order of the message");
+        await Task.Delay(300, TestContext.Current.CancellationToken);
+        File.Exists(directory.SnapshotFile).Should().BeFalse("the book holds only a part of the message");
+
+        await EnqueueMessageAsync(engine, 0, isComplete: true,
+            new Order(3, OrderSide.Sell, 101, 10, accountId: 7, symbol: "EURUSD"));
+
+        await WaitUntilAsync(() => File.Exists(directory.SnapshotFile), "snapshot after the message");
+        await engine.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task StopWithinAMessage_ShouldKeepThePreviousSnapshotAndReadTheMessageAgain()
+    {
+        using var directory = new TempDirectory();
+        await WriteSnapshotWithRestingOrderAsync(directory, "topic-a");
+        using (var engine = CreateEngine(new FakeTradeProducer(), Options(directory, verify: true), enableSnapshot: true))
+        {
+            engine.PrepareReplay("topic-a", Log(0, 7));
+            await engine.StartAsync(CancellationToken.None);
+            await EnqueueMessageAsync(engine, 6, isComplete: false, CrossingBuy);
+            await engine.StopAsync(CancellationToken.None);
+        }
+
+        var producer = new FakeTradeProducer { Trades = new() };
+        using var restarted = CreateEngine(producer, Options(directory, verify: true), enableSnapshot: true);
+
+        restarted.PrepareReplay("topic-a", Log(0, 7)).Should().Equal(new TopicPartitionOffset(Orders, 6));
+        await restarted.StartAsync(CancellationToken.None);
+        await EnqueueMessageAsync(restarted, 6, isComplete: true, CrossingBuy);
+        await restarted.StopAsync(CancellationToken.None);
+        producer.Trades.Should().ContainSingle().Which.Id.Should().Be(TradeIdentity.Create(0, 6, 0));
+    }
 }

@@ -56,8 +56,23 @@ internal sealed unsafe class KafkaOrderProducer(
         return config;
     }
 
-    protected override void OnRefused(nint opaque, ErrorCode error)
-        => Failed?.Invoke(opaque, mayExecute: false, new Error(error).Reason);
+    // Refused orders are reported by the thread that sends them, all others by the event thread.
+    private readonly ThreadLocal<(OrderLogEntry Entry, SymbolCache Symbols)> _failed =
+        new(static () => (new OrderLogEntry(), new SymbolCache([.. InstrumentCatalog.All.Select(i => i.Symbol)])));
+
+    protected override void OnRefused(in Message message, ErrorCode error)
+        => ReportFailure(in message, mayExecute: false, error);
+
+    /// <summary>A failure concerns every order of the message. Its bytes are still there to name them.</summary>
+    private void ReportFailure(in Message message, bool mayExecute, ErrorCode error)
+    {
+        if (Failed is not { } failed) return;
+
+        var (entry, symbols) = _failed.Value;
+        entry.Decode(new ReadOnlySpan<byte>(message.Payload, checked((int)message.PayloadLength)), symbols);
+        var reason = new Error(error).Reason;
+        foreach (ref readonly var order in entry.Orders) failed(order.CorrelationId, mayExecute, reason);
+    }
 
     protected override void OnDeliveryReports(ReadOnlySpan<nint> messages)
     {
@@ -65,23 +80,23 @@ internal sealed unsafe class KafkaOrderProducer(
         {
             var message = (Message*)pointer;
             if (message->Error != ErrorCode.NoError)
-                Failed?.Invoke(
-                    message->Opaque, GetStatus(message) != MessageNotPersisted, new Error(message->Error).Reason);
+                ReportFailure(in *message, GetStatus(message) != MessageNotPersisted, message->Error);
         }
     }
 
     private sealed class OrderBatch(KafkaOrderProducer producer) : IOrderBatch
     {
-        private readonly Batch _batch = new(producer);
+        private readonly SharedMessages _messages = new(producer, OrderLogEntry.MaxOrders);
 
         public void Add(SubmitOrderRequest order, long correlationId)
         {
             var (key, symbolUtf8) = Routes[order.Symbol];
-            var size = OrderMessage.Encode(order, correlationId, symbolUtf8, _batch.NextValue);
-            _batch.Add(key, size, (nint)correlationId, producer.TraceOrders ? Activity.Current : null);
+            var target = _messages.Next(
+                key, OrderLogEntry.MaxAppendedSize(symbolUtf8.Length), producer.TraceOrders ? Activity.Current : null);
+            _messages.Commit(OrderLogEntry.Append(target, order, correlationId, symbolUtf8));
         }
 
-        public void Flush() => _batch.Flush();
+        public void Flush() => _messages.Flush();
     }
 
     private bool TraceOrders { get; } = traceOrders;
