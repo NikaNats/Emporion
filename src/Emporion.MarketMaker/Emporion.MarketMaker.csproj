@@ -10,6 +10,11 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<UserSecretsId>dotnet-MarketMaker-uuid</UserSecretsId>
 	</PropertyGroup>
+	<ItemGroup>
+		<!-- An idle worker thread sleeps at once. Spinning first, the default, cost up to a quarter of a
+		     service's processor time and made nothing faster, see BENCHMARKS.md. -->
+		<RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
+	</ItemGroup>
 
 	<ItemGroup>
 		<InternalsVisibleTo Include="Emporion.Benchmarks" />

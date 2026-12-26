@@ -7,9 +7,57 @@ The [current results](#current-results-2026-12-26) come from a cloud container. 
 > **Environment:** cloud container, 4 vCPUs of an Intel Xeon at 2.10 GHz, 16 GB, Ubuntu 24.04 | .NET SDK 11.0.101, runtime 11.0.1  
 > **Shared by everything:** the broker, the database and the load generator run in the same container.  
 > One benchmark at a time, Release, medians with (min–max).  
-> The first five rounds below were measured on 2026-12-26. The three rounds after them, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
+> The first six rounds below were measured on 2026-12-26. The three rounds after them, "All services", the first "Kafka to PostgreSQL" section, "From the match to PostgreSQL" and the first two "End to end" sections were measured on 2026-12-25, everything else on 2026-12-24.
 
-### Latest round: several orders per Kafka message
+### Latest round: smaller indexes and no idle spinning
+
+**Before** is commit `d0451fc`. Alternating, five runs per version, three for the 16,000,000 messages. "BTree" is the new version with `TradeProcessor:TimeIndex=BTree`, which keeps the index on time and symbol that was there before.
+
+**Full load (`--system … load`).**
+
+| Messages | Metric | Before | After, BTree | After, BRIN (default) |
+| :--- | :--- | ---: | ---: | ---: |
+| 16,000,000 | **Whole system**, messages / sec | 1,265,376 (1,208,457–1,365,359) | 1,282,427 (1,208,419–1,379,200) | **1,488,958** (1,475,696–1,636,253) |
+| | **Kafka to PostgreSQL**, trades / sec | 679,062 (656,385–712,157) | 672,506 (659,303–760,063) | **838,529** (830,599–925,841) |
+| | TradeProcessor, CPU time | 7.4 s (7.1–8.0) | 8.1 s (7.1–8.9) | 10.6 s (9.2–11.1) |
+| | TradeProcessor, peak memory | 220 MB (219–220) | 223 MB (219–230) | 223 MB (222–226) |
+| | Engine, messages / sec | 4,404,770 (3,889,354–4,607,071) | 4,009,446 (3,292,241–4,109,654) | 4,477,022 (4,104,480–4,616,340) |
+| 4,000,000 | **Whole system**, messages / sec | 922,786 (773,107–1,068,768) | 948,347 (849,045–1,101,102) | **1,075,616** (1,033,572–1,147,238) |
+| | **Kafka to PostgreSQL**, trades / sec | 559,762 (517,895–571,255) | 563,500 (471,227–680,450) | **698,562** (647,592–761,274) |
+| | TradeProcessor, CPU time | 5.7 s (4.8–5.9) | 6.1 s (4.5–6.9) | 5.8 s (4.8–6.3) |
+
+The engine's program did not change in this round, so its differences are only the variation. In the long run TradeProcessor itself needs about 40% more processor time per trade with BRIN. The cause was not examined.
+
+**Latency and resources (`--system … latency`).**
+
+| Load | | Before | After, BTree | After, BRIN (default) |
+| :--- | :--- | ---: | ---: | ---: |
+| 11,300 messages/s | Order → DB p50 | 1.87 ms (1.84–1.96) | 1.89 ms (1.77–2.01) | 1.92 ms (1.81–2.09) |
+| | Order → DB p99 | 4.51 ms (3.67–5.12) | 3.26 ms (2.94–5.95) | 3.59 ms (3.06–4.70) |
+| | Order → DB p99.9 | 20.99 ms (10.88–25.31) | 10.87 ms (9.40–65.28) | 12.61 ms (5.77–14.67) |
+| | **TradeProcessor, CPU** | 26.2% (22.9–27.0) | **16.6%** (15.8–17.5) | **17.5%** (16.1–18.9) |
+| | MarketMaker, CPU | 15.0% (14.6–15.7) | 13.4% (12.4–14.1) | 14.1% (12.7–14.9) |
+| | Engine, CPU | 12.3% (12.2–13.3) | 13.2% (12.1–13.8) | 13.5% (12.8–14.2) |
+| 101,300 messages/s | Order → DB p50 | 2.53 ms (2.34–2.75) | 2.40 ms (2.28–2.60) | 2.49 ms (2.30–2.76) |
+| | Order → DB p99 | 19.78 ms (14.00–111.05) | 13.74 ms (12.18–14.67) | 13.85 ms (7.47–15.20) |
+| | Order → DB p99.9 | 84.14 ms (46.07–237.27) | 75.58 ms (55.21–88.72) | 65.98 ms (48.85–86.55) |
+| | **TradeProcessor, CPU** | 34.2% (32.1–38.2) | **22.6%** (21.6–24.3) | **23.8%** (21.1–25.9) |
+| | MarketMaker, CPU | 28.8% (25.9–30.2) | 25.1% (23.4–27.1) | 26.0% (23.3–28.7) |
+| | Engine, CPU | 22.3% (22.0–24.5) | 22.3% (21.2–23.8) | 23.6% (20.6–25.3) |
+
+The median latency did not change. The rare delays were shorter in the median of the runs, but the ranges overlap.
+
+* **The index on the time is a BRIN index.** It stores one summary per 32 pages instead of an entry per trade. TradeProcessor adds the newest trades to it every 10 seconds. This is the whole gain at full load.
+* **What it costs:** it knows no order. In a table with 1,660,000 trades, "the newest 50 trades of EURUSD" takes 89 ms instead of 0.8 ms and gets slower as the table grows; a time range with 10,000 trades takes 9 ms instead of 3 ms. Limit the time in such a query, or set `TradeProcessor:TimeIndex=BTree`. Nothing in this repository runs the first query.
+* **The unique index is about 36% smaller**, 32 instead of 50 bytes per trade. The rows of a batch are sorted by trade ID, and `LogId` comes first in the index. PostgreSQL then recognises that each of the parallel batches continues a run, and fills the pages instead of leaving them half empty. This was not faster by itself. Only new tables get it.
+* **Idle threads sleep at once** in TradeProcessor and MarketMaker (`System.Threading.ThreadPool.UnfairSemaphoreSpinLimit=0`). By default a .NET worker thread first spins for a while, in case work arrives. With a batch every millisecond that was a third of TradeProcessor's processor time. The engine keeps the default: it gained nothing, and gRPC batches were 6–7% slower in both pairs of runs.
+* **Rejected:** a table partitioned by log shard. With perfectly separated writers it was 28% faster, with realistic batches not at all.
+
+**Checked with crashes.** The old version ran first, then the new TradeProcessor replaced it on the same table and topics, with BRIN. After that the engine and TradeProcessor were each killed three times with `kill -9`. The `trades` topic held 1,331,549 trades with the repeats, PostgreSQL exactly the 1,167,223 different ones, each once, and a fresh engine that read all orders again produced the same set. The script is not part of the repository.
+
+**What is left** is still PostgreSQL. The unique index is the only expensive one now, and it is what keeps every trade from being stored twice.
+
+### The round before: several orders per Kafka message
 
 **Before** is commit `54eacab`. Alternating, five runs per version, three for the 16,000,000 messages. Each version ran with its own copy of the benchmark, because the format of the `orders` topic differs. "Messages" are orders and cancels, as in all rounds, no matter how many of them share a Kafka message.
 
@@ -71,9 +119,9 @@ At 11,300 messages/s nothing improved. The rare delays from the match to the dat
 | Only the unique one | 1,293,000 | 2.5 µs |
 | None | 3,148,000 | 1.0 µs |
 
-A BRIN index would store trades about 38% faster, but it cannot sort: "the newest 50 trades of EURUSD" took 89 ms instead of 0.8 ms in this table and would get slower as it grows, and a time range with 10,000 trades 9 ms instead of 3 ms. Nothing in this repository runs the first query, but others may, so the index stays. Sorting the rows of a batch changed little.
+A BRIN index would store trades about 38% faster, but it cannot sort: "the newest 50 trades of EURUSD" took 89 ms instead of 0.8 ms in this table and would get slower as it grows, and a time range with 10,000 trades 9 ms instead of 3 ms. Nothing in this repository runs the first query, but others may, so the index stayed in this round. The latest round makes BRIN the default.
 
-### The round before: several trades per Kafka message
+### Two rounds before: several trades per Kafka message
 
 **Before** is commit `d359ffb`. Alternating, five runs per version, three for the 16,000,000 messages. The machine was slower than in the round before, as "Before" shows; only compare the two columns.
 
@@ -120,11 +168,11 @@ A message held 47 trades in the long run (median, 32–47) and 43 in the short o
 
 **Checked with crashes.** About 60,000 messages per second, first with the old versions of the engine and TradeProcessor, then with the new ones on the same topic; after that each was killed three times with `kill -9`. The topic held 1,616,014 trades with the repeats, 128,083 of them in the old format. PostgreSQL held exactly the 1,402,628 different ones, each once, and a fresh engine that read all orders again produced the same set. The script is not part of the repository.
 
-**What is left** at full load is mostly PostgreSQL, and in the engine the orders, which still took one Kafka message each. The latest round changes that.
+**What is left** at full load is mostly PostgreSQL, and in the engine the orders, which still took one Kafka message each. The round after it changed that.
 
 The benchmark now measures the engine until the topic stops growing, because the number of messages no longer tells the number of trades. Both columns were measured that way.
 
-### Two rounds before: less work in PostgreSQL, Redis and TradeProcessor
+### Three rounds before: less work in PostgreSQL, Redis and TradeProcessor
 
 **Before** is commit `0e5d883`. Alternating, five runs per version, three for the 16,000,000 messages. In a profile of the full load PostgreSQL still takes about 40% of the four CPUs, the client library's network threads 14%, .NET's worker threads 13% and the matching thread 9%.
 
@@ -174,9 +222,9 @@ The two changes in PostgreSQL alone, with four connections that copy 1,600,000 t
 
 **What did not help** (three to five runs each): sending trades uncompressed (862,000–921,000 messages/s against 934,000–972,000), sorting a batch by trade ID or time, batches of 20,000 trades, and no row IDs. Splitting batches by partition again used less CPU per row (3.6 against 4.0 µs with three connections) but was not faster.
 
-**What is left** needed a different design, not tuning: much of the remaining cost occurred once per message, in Kafka's client library. The round after it changed that for trades, the latest one for orders.
+**What is left** needed a different design, not tuning: much of the remaining cost occurred once per message, in Kafka's client library. The two rounds after it changed that, first for trades and then for orders.
 
-### Three rounds before: no waiting before sending
+### Four rounds before: no waiting before sending
 
 **Before** is commit `b3e5847`. Alternating, five runs per version, three for the 16,000,000 messages.
 
@@ -215,9 +263,9 @@ The two changes in PostgreSQL alone, with four connections that copy 1,600,000 t
 
 **What did not help:** a wait of 0.1 ms (at 11,300 messages/s the library still waits a full one: 4.4 ms) and only one or two requests on the way at a time.
 
-### Four rounds before: fewer steps per trade in PostgreSQL
+### Five rounds before: fewer steps per trade in PostgreSQL
 
-**Before** is commit `5aef2c9`. Alternating, five runs per version unless noted, with the same recorded participants as in "Five rounds before", so these results can be compared with that section but not with older ones. While the four services work through a waiting log, PostgreSQL used about 1.9 of the 4 CPUs, the engine 0.95 and the TradeProcessor 0.3. The engine did not change; its rows show how much the machine alone varies.
+**Before** is commit `5aef2c9`. Alternating, five runs per version unless noted, with the same recorded participants as in "Six rounds before", so these results can be compared with that section but not with older ones. While the four services work through a waiting log, PostgreSQL used about 1.9 of the 4 CPUs, the engine 0.95 and the TradeProcessor 0.3. The engine did not change; its rows show how much the machine alone varies.
 
 **Full load (`--system … load`).**
 
@@ -283,7 +331,7 @@ What made the difference, tested with four connections that copy 1,600,000 trade
 
 **What did not help** (one to three runs each): three, two or six batches at once instead of four, batches of 20,000 trades, no row IDs, and no index deduplication. Splitting batches by partition used about 15% less CPU per row, but was not faster.
 
-### Five rounds before: the matching thread, with the simulated participants
+### Six rounds before: the matching thread, with the simulated participants
 
 **Before** is commit `8cf5d6d`. Alternating, six runs per version for the full load, five for everything else unless noted. Unlike in earlier rounds the tests are part of the repository: `--flow` and `--system`.
 
@@ -378,7 +426,7 @@ What made the difference:
 
 **What did not help:** sorting each batch by symbol before it goes to PostgreSQL (607,000–618,000 rows/s before, 582,000–615,000 after, four runs each) and the "C" collation for the index on symbol and time (580,000–628,000). PostgreSQL remains the largest user of the four CPUs in the whole system and the next limit.
 
-### Six rounds before: rare delays, start-up and long runs
+### Seven rounds before: rare delays, start-up and long runs
 
 **Before** is commit `1d5e816`. Five runs per version (ten for the whole system), alternating. The scripts are not part of the repository.
 
@@ -431,9 +479,9 @@ Measured by control group, PostgreSQL's files made up about 80% of the data wait
 
 **A full book.** (No longer the case: MarketMaker now simulates participants that cancel their orders.) MarketMaker never cancels, so its orders at the outer prices pile up. After about 45 s at 100,000 orders/s, or, by calculation, 7 minutes at the default load, the book holds its maximum of 500,000 orders, and about 12% of the orders are rejected from then on. The system keeps running, but this is a property of the generator to keep in mind.
 
-### Seven rounds before: a smaller index on the time
+### Eight rounds before: a smaller index on the time
 
-**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, eight rounds before".
+**Before** is commit `4abb03e`. Alternating, five runs per version, ten for the whole system. The scripts are not part of the repository; the tests are the same as in "All services, nine rounds before".
 
 | | Metric | Before | After |
 | :--- | :--- | ---: | ---: |
@@ -467,7 +515,7 @@ What did not help, in one to three runs each: turning off index deduplication, t
 
 **What is left: the index on symbol and time.** Without it as well the whole system reached 791,000 orders/s (769,000–852,000, three runs), against 721,000 (681,000–732,000) in the neighbouring runs. Then every search by symbol reads the whole table, so it is kept.
 
-### All services, eight rounds before
+### All services, nine rounds before
 
 **Before** is commit `12ffb14`. Five runs per version, alternating. The scripts are not part of the repository.
 
@@ -561,6 +609,8 @@ What changed, and what it brought:
 * **Orders are passed to librdkafka in batches** and encoded in place, like trades. This was the largest cost inside the service, but not for the whole stream: only the p95 improved clearly. The throughput ranges overlap.
 * **`StreamOrderBatches` accepts many orders per message.** This is where the large gain comes from. With one order per message, HTTP/2, TLS and gRPC do their work once per order, and no change behind them can avoid that.
 * **The table of orders that wait for an acknowledgement has eight locks instead of one.** In three runs each, batches went from 621,000 to 739,000 orders/s.
+
+**Repeated on 2026-12-26** with commit `d0451fc`, two runs: 157,085 and 148,955 orders/s with one order per message, 1,380,455 and 1,291,874 with 100. Most of the difference comes from several orders sharing a Kafka message. At 10,000 orders/s p50 was 1.21 and 1.16 ms, p95 2.05 and 1.92 ms.
 
 The runs above use an engine and a broker that are already running (`--grpc https://localhost:17443`). Without an address the benchmark starts the whole system, including PostgreSQL, on the same four vCPUs. One such run reached 93,000 orders/s with single orders and 425,000 with batches.
 
