@@ -10,7 +10,7 @@ public class TradeDbContext(DbContextOptions<TradeDbContext> options) : DbContex
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<TradeRecord>()
-            .HasKey(t => new { t.LogId, t.TradeId });
+            .HasKey(t => new { t.TradeId, t.LogId });
 
         modelBuilder.Entity<TradeRecord>()
             .Property(t => t.Id)
