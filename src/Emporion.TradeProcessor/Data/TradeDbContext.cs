@@ -10,14 +10,13 @@ public class TradeDbContext(DbContextOptions<TradeDbContext> options) : DbContex
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<TradeRecord>()
-            .HasKey(t => new { t.TradeId, t.LogId });
+            .HasKey(t => new { t.LogId, t.TradeId });
 
         modelBuilder.Entity<TradeRecord>()
             .Property(t => t.Id)
             .ValueGeneratedOnAdd();
 
-        modelBuilder.Entity<TradeRecord>()
-            .HasIndex(t => new { t.Timestamp, t.Symbol });
+        // The index on the time depends on a setting, see TimeIndex. The Worker creates it with the table.
     }
 }
 

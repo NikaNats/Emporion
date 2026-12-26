@@ -345,7 +345,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false, "TradeId,LogId")]
+    [InlineData(false, "LogId,TradeId")]
     [InlineData(true, "Id")]
     public async Task OldTable_ShouldGetTheNaturalPrimaryKeyUnlessSomethingDependsOnTheOldOne(
         bool viewNeedsOldKey, string expectedKey)
@@ -410,7 +410,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
                                                                FROM pg_index
                                                                WHERE indrelid = '"Trades"'::regclass AND NOT indisunique
                                                                """);
-            Assert.Equal("\"IX_Trades_Timestamp_Symbol\"", await indexes.ExecuteScalarAsync(cancellationToken));
+            Assert.Equal("\"IX_Trades_Timestamp_Brin\"", await indexes.ExecuteScalarAsync(cancellationToken));
 
             // With a volatile default COPY would insert row by row. The time must still be that of the
             // row and not, as with now(), that of the transaction.
@@ -423,6 +423,44 @@ public class InfrastructureChaosTests : IAsyncLifetime
                                                             WHERE d.adrelid = '"Trades"'::regclass AND "LogId" = 9
                                                             """);
             Assert.Equal(start > 1, await time.ExecuteScalarAsync(cancellationToken));
+        }
+    }
+
+    [Fact]
+    public async Task TimeIndex_ShouldFollowTheSettingAndFindTradesByTime()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var services = CreateStorageServices();
+        var dataSource = services.GetRequiredService<NpgsqlDataSource>();
+
+        // Each start finds the index of the one before.
+        var id = 0;
+        foreach (var (setting, expected) in ((string?, string)[])
+                 [(null, "brin"), ("BTree", "btree"), ("BTree", "btree"), ("Brin", "brin")])
+        {
+            var (worker, storedOffsets, subscribed) = CreateWorker(services, setting);
+            await worker.StartAsync(cancellationToken);
+            await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+            var trade = Trade(++id);
+            await worker.EnqueueWorkItemForTest(new TradeWorkItem(trade, 0, id));
+            await WaitUntilAsync(
+                () => Task.FromResult(!storedOffsets.IsEmpty), TimeSpan.FromSeconds(30), cancellationToken);
+            if (expected == "brin") await Worker.SummarizeTimeIndexAsync(dataSource, cancellationToken);
+            await worker.StopAsync(cancellationToken);
+
+            await using var index = dataSource.CreateCommand("""
+                                                             SELECT string_agg(a.amname, ',')
+                                                             FROM pg_index i
+                                                             JOIN pg_class c ON c.oid = i.indexrelid
+                                                             JOIN pg_am a ON a.oid = c.relam
+                                                             WHERE i.indrelid = '"Trades"'::regclass AND NOT i.indisunique
+                                                             """);
+            Assert.Equal(expected, await index.ExecuteScalarAsync(cancellationToken));
+            await using var search = dataSource.CreateCommand($"""
+                                                               SET enable_seqscan = off;
+                                                               SELECT "TradeId" FROM "Trades" WHERE "Timestamp" = {trade.Timestamp}
+                                                               """);
+            Assert.Equal((long)id, await search.ExecuteScalarAsync(cancellationToken));
         }
     }
 
@@ -439,7 +477,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
 
     /// <summary>A worker without a real consumer; the offsets it would hand to Kafka are recorded.</summary>
     private (Worker Worker, ConcurrentQueue<long> StoredOffsets, Task Subscribed) CreateWorker(
-        IServiceProvider services)
+        IServiceProvider services, string? timeIndex = null)
     {
         var storedOffsets = new ConcurrentQueue<long>();
         var consumer = Substitute.For<IConsumer<Ignore, TradeLogEntry>>();
@@ -452,7 +490,8 @@ public class InfrastructureChaosTests : IAsyncLifetime
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["ConnectionStrings:kafka"] = _kafkaContainer.GetBootstrapAddress()
+                ["ConnectionStrings:kafka"] = _kafkaContainer.GetBootstrapAddress(),
+                ["TradeProcessor:TimeIndex"] = timeIndex
             })
             .Build();
 

@@ -53,6 +53,39 @@ internal sealed class TradeBatch(int capacity)
     public bool HasRecords { get; set; }
     public TradeCopyBuffer CopyData { get; } = new(capacity);
 
+    // Only used while encoding; as long as the largest batch so far.
+    private long[] _tradeIds = [];
+    private int[] _positions = [];
+
+    /// <summary>
+    ///     Encodes the trades in the order of their IDs. They arrive grouped by instrument; PostgreSQL then
+    ///     had to split half-filled index pages, and the index grew by a quarter more.
+    /// </summary>
+    public void Encode()
+    {
+        CopyData.Clear();
+        if (_tradeIds.Length < Items.Count)
+        {
+            _tradeIds = new long[Math.Max(Items.Count, capacity)];
+            _positions = new int[_tradeIds.Length];
+        }
+
+        // A poison-pill marker has no record. It is part of the batch so that its offset is
+        // released together with the records before it.
+        var items = CollectionsMarshal.AsSpan(Items);
+        var count = 0;
+        for (var i = 0; i < items.Length; i++)
+            if (items[i].Record is { } record)
+            {
+                _tradeIds[count] = record.TradeId;
+                _positions[count++] = i;
+            }
+
+        Array.Sort(_tradeIds, _positions, 0, count);
+        foreach (var position in _positions.AsSpan(0, count))
+            CopyData.Add(items[position].Record!.Value);
+    }
+
     public void Clear()
     {
         Items.Clear();
@@ -60,6 +93,19 @@ internal sealed class TradeBatch(int capacity)
         CopyData.Clear();
         HasRecords = false;
     }
+}
+
+/// <summary>The index for searches by time, setting <c>TradeProcessor:TimeIndex</c>.</summary>
+public enum TimeIndex
+{
+    /// <summary>
+    ///     A summary per 32 pages, the default. Costs almost nothing to maintain, but knows no order: the
+    ///     newest trades without a limit on the time are only found by reading the whole table.
+    /// </summary>
+    Brin,
+
+    /// <summary>On time and symbol. Finds the newest trades of a symbol at once, but slows storing down.</summary>
+    BTree
 }
 
 public sealed class Worker : BackgroundService
@@ -73,6 +119,9 @@ public sealed class Worker : BackgroundService
     private const int QueueCapacity = 4 * BatchSize;
 
     private const string Topic = "trades";
+
+    /// <summary>How often the trades stored since the last time are added to <see cref="TimeIndex.Brin" />.</summary>
+    private static readonly TimeSpan IndexSummaryInterval = TimeSpan.FromSeconds(10);
 
     /// <summary>Prices are for display, so nobody can use more than one per symbol and screen refresh.</summary>
     private static readonly TimeSpan TickerInterval = TimeSpan.FromMilliseconds(16);
@@ -108,6 +157,9 @@ public sealed class Worker : BackgroundService
     // Newest price per symbol of the batch being published (owned by the DB writer loop).
     private readonly Dictionary<string, long> _latestPrices = [with(StringComparer.Ordinal)];
 
+    private readonly TimeIndex _timeIndex;
+    private long _storedSinceSummary;
+
     // The last stored batch held trades that were already stored, as after a crash.
     private volatile bool _replaying;
     private readonly IServiceProvider _serviceProvider;
@@ -125,6 +177,7 @@ public sealed class Worker : BackgroundService
         _consumer = consumer ?? throw new ArgumentNullException(nameof(consumer));
         _redis = redis ?? throw new ArgumentNullException(nameof(redis));
         _config = config ?? throw new ArgumentNullException(nameof(config));
+        _timeIndex = config.GetValue("TradeProcessor:TimeIndex", TimeIndex.Brin);
 
         _tradeChannel = Channel.CreateBounded<TradeWorkItem>(new BoundedChannelOptions(QueueCapacity)
         {
@@ -162,12 +215,15 @@ public sealed class Worker : BackgroundService
         var consumeTask = Task.Run(() => ConsumeKafkaLoopAsync(consumeToken), CancellationToken.None);
         var dbTask = Task.Run(() => DbBatchWriterLoopAsync(stoppingToken, faultCts), CancellationToken.None);
         var redisTask = Task.Run(() => RedisPublisherLoopAsync(), CancellationToken.None);
+        var indexTask = _timeIndex == TimeIndex.Brin ? SummarizeTimeIndexLoopAsync(consumeToken) : Task.CompletedTask;
 
         // Wait for either a fault in any worker OR host shutdown.
         var first = await Task.WhenAny(consumeTask, dbTask, redisTask).ConfigureAwait(false);
 
         // Stop the consumer and signal the sibling loops to wind down.
         await faultCts.CancelAsync().ConfigureAwait(false);
+
+        await indexTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); // only searches depend on it
 
         // 1. Wait for the Kafka consumer to stop reading, then complete the input channel.
         //    A faulted loop must not skip the flush/commit/close below, so nothing throws yet.
@@ -217,7 +273,7 @@ public sealed class Worker : BackgroundService
         // Building an index on a large table can take minutes; with the default limit of 30 seconds
         // the service would start over forever.
         db.Database.SetCommandTimeout(0);
-        await db.Database.ExecuteSqlRawAsync("""
+        const string schema = """
                                              -- Instances that start together take turns, until all of this is done.
                                              SELECT pg_advisory_xact_lock(hashtext('Emporion.Trades.Schema'));
                                              -- The database server's clock, read for every row. It is declared STABLE on
@@ -303,9 +359,11 @@ public sealed class Worker : BackgroundService
                                              -- Trade IDs are positions in an order log, so they repeat when the
                                              -- topic is recreated: the old index on TradeId alone would then
                                              -- reject real trades.
-                                             -- TradeId comes first because it decides nearly every comparison. Tables
-                                             -- of earlier versions keep their index, which has the columns reversed.
-                                             CREATE UNIQUE INDEX IF NOT EXISTS "IX_Trades_LogId_TradeId" ON "Trades" ("TradeId", "LogId");
+                                             -- LogId comes first because it stays the same: PostgreSQL then sees that
+                                             -- parallel batches each continue a run of trades, and fills the index pages
+                                             -- instead of leaving them half empty. Existing tables keep their index,
+                                             -- which can have the columns reversed.
+                                             CREATE UNIQUE INDEX IF NOT EXISTS "IX_Trades_LogId_TradeId" ON "Trades" ("LogId", "TradeId");
                                              DROP INDEX IF EXISTS "IX_Trades_TradeId";
                                              -- The unique index is also the primary key. Earlier versions had the
                                              -- key on "Id", one more index to write for every trade that no query
@@ -335,15 +393,71 @@ public sealed class Worker : BackgroundService
                                                  WHEN dependent_objects_still_exist THEN
                                                      RAISE NOTICE 'Keeping the primary key on "Trades"."Id"';
                                              END $key$;
+                                             DROP INDEX IF EXISTS "IX_Trades_Symbol_Timestamp";
+                                             DROP INDEX IF EXISTS "IX_Trades_Timestamp";
+                                             """;
+        // The other index is only dropped once its replacement exists.
+        const string bTree = """
+
                                              -- The time comes first although searches are mostly for one symbol: new
                                              -- entries then go to the end of the index, which costs about a quarter less
                                              -- processor time per trade than an index by symbol. A search reads the index
                                              -- entries of the other symbols in its time range as well.
                                              CREATE INDEX IF NOT EXISTS "IX_Trades_Timestamp_Symbol" ON "Trades" ("Timestamp", "Symbol");
-                                             DROP INDEX IF EXISTS "IX_Trades_Symbol_Timestamp";
                                              DROP INDEX IF EXISTS "IX_Trades_Timestamp_Brin";
-                                             DROP INDEX IF EXISTS "IX_Trades_Timestamp";
-                                             """, stoppingToken).ConfigureAwait(false);
+                                             """;
+        const string brin = """
+
+                                             -- Its own summaries need autovacuum, which falls behind at high rates and
+                                             -- then logs a line for every range. See SummarizeTimeIndexLoopAsync.
+                                             CREATE INDEX IF NOT EXISTS "IX_Trades_Timestamp_Brin" ON "Trades"
+                                                 USING brin ("Timestamp") WITH (pages_per_range = 32, autosummarize = off);
+                                             DROP INDEX IF EXISTS "IX_Trades_Timestamp_Symbol";
+                                             """;
+        var sql = schema + (_timeIndex == TimeIndex.Brin ? brin : bTree);
+        await db.Database.ExecuteSqlRawAsync(sql, stoppingToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Adds new trades to the block range index on the time. Until then a search for a time range
+    ///     still finds them, but has to read all of them.
+    /// </summary>
+    private async Task SummarizeTimeIndexLoopAsync(CancellationToken ct)
+    {
+        var dataSource = _serviceProvider.GetRequiredService<NpgsqlDataSource>();
+        using var timer = new PeriodicTimer(IndexSummaryInterval);
+        while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+        {
+            if (Interlocked.Exchange(ref _storedSinceSummary, 0) == 0) continue;
+
+            try
+            {
+                await SummarizeTimeIndexAsync(dataSource, ct).ConfigureAwait(false);
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.LockNotAvailable)
+            {
+                // A vacuum is running, which does the same.
+            }
+            catch (Exception ex) when (ex is NpgsqlException or SocketException)
+            {
+                // Only searches depend on this; storing trades has its own error handling.
+                _logger.LogIndexSummaryFailed(ex.Message);
+            }
+        }
+    }
+
+    internal static async Task SummarizeTimeIndexAsync(NpgsqlDataSource dataSource, CancellationToken ct)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        // Waiting for a second would make PostgreSQL cancel a vacuum that is in the way, and on a
+        // large table no vacuum would ever finish.
+        await using var command = new NpgsqlCommand("""
+                                                    SET LOCAL lock_timeout = '200ms';
+                                                    SELECT brin_summarize_new_values('"IX_Trades_Timestamp_Brin"');
+                                                    """, conn, tx);
+        await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -376,7 +490,7 @@ public sealed class Worker : BackgroundService
                     await createTemp.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 }
 
-                Encode(batch);
+                batch.Encode();
                 await CopyAsync(conn, "_TradesWarmUp", batch.CopyData, ct).ConfigureAwait(false);
             }
         }
@@ -588,7 +702,7 @@ public sealed class Worker : BackgroundService
             static state => ((CancellationTokenSource)state!).CancelAfter(TimeSpan.FromSeconds(10)),
             flushCts);
 
-        Encode(batch);
+        batch.Encode();
         return await PersistBatchWithRetryAsync(dataSource, batch, flushCts.Token).ConfigureAwait(false);
     }
 
@@ -657,6 +771,7 @@ public sealed class Worker : BackgroundService
                 sw.Stop();
 
                 TradesPersisted.Add(insertedCount);
+                Interlocked.Add(ref _storedSinceSummary, insertedCount);
                 _logger.LogBatchSaved(insertedCount, recordCount - insertedCount, sw.ElapsedMilliseconds);
                 return insertedCount;
             }
@@ -769,17 +884,6 @@ public sealed class Worker : BackgroundService
         return links;
     }
 
-    private static void Encode(TradeBatch batch)
-    {
-        batch.CopyData.Clear();
-
-        // A poison-pill marker has no record. It is part of the batch so that its offset is
-        // released together with the records before it.
-        foreach (ref readonly var item in CollectionsMarshal.AsSpan(batch.Items))
-            if (item.Record is { } record)
-                batch.CopyData.Add(in record);
-    }
-
     private static void CollectLatestPrices(List<TradeWorkItem> batch, Dictionary<string, long> latestPrices)
     {
         foreach (ref readonly var item in CollectionsMarshal.AsSpan(batch))
@@ -878,4 +982,8 @@ internal static partial class TradeProcessorLogExtensions
     [LoggerMessage(EventId = 307, Level = LogLevel.Warning,
         Message = "The Kafka client's native handle was not found; trades are read through its public API, which allocates per trade.")]
     public static partial void LogManagedConsume(this ILogger logger);
+
+    [LoggerMessage(EventId = 308, Level = LogLevel.Warning,
+        Message = "The index on the time was not updated, searches by time may be slow: {Message}")]
+    public static partial void LogIndexSummaryFailed(this ILogger logger, string message);
 }

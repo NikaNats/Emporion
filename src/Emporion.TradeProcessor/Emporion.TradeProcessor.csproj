@@ -9,6 +9,11 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<UserSecretsId>dotnet-TradeProcessor-0abb1e54-9e35-4f6c-9928-eb972d4e8b4e</UserSecretsId>
 	</PropertyGroup>
+	<ItemGroup>
+		<!-- An idle worker thread sleeps at once. Spinning first, the default, cost up to a quarter of a
+		     service's processor time and made nothing faster, see BENCHMARKS.md. -->
+		<RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
+	</ItemGroup>
 
 	<ItemGroup>
 		<PackageReference Include="Aspire.Confluent.Kafka" />
