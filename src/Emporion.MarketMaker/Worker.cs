@@ -172,7 +172,7 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
         var producerConfig = new ProducerConfig
         {
             BootstrapServers = bootstrapServers,
-            LingerMs = 1, // orders are handed over in whole batches
+            LingerMs = 0, // orders are handed over in whole batches, so there is nothing to wait for
             BatchSize = 512 * 1024,
             MessageMaxBytes = 900_000,
             BatchNumMessages = 10_000,
