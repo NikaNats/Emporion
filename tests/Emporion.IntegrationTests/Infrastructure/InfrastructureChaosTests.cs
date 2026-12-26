@@ -366,6 +366,8 @@ public class InfrastructureChaosTests : IAsyncLifetime
                                                                "InsertedAt" timestamp with time zone NOT NULL
                                                            );
                                                            CREATE INDEX "IX_Trades_Timestamp" ON "Trades" ("Timestamp");
+                                                           CREATE INDEX "IX_Trades_Timestamp_Brin" ON "Trades" USING brin ("Timestamp");
+                                                           CREATE INDEX "IX_Trades_Symbol_Timestamp" ON "Trades" ("Symbol", "Timestamp");
                                                            INSERT INTO "Trades" VALUES (DEFAULT, 1, 1, 2, 100, 10, 'EURUSD', 1, now());
                                                            """))
         {
@@ -402,61 +404,26 @@ public class InfrastructureChaosTests : IAsyncLifetime
             await using var count = dataSource.CreateCommand("""SELECT count(*) FROM "Trades" """);
             Assert.Equal(1L + start, await count.ExecuteScalarAsync(cancellationToken));
 
-            // The time has one index, of the kind that costs almost nothing to write.
-            await using var timeIndex = dataSource.CreateCommand("""
-                                                                 SELECT string_agg(c.relname || ' ' || m.amname, ',')
-                                                                 FROM pg_index i
-                                                                 JOIN pg_class c ON c.oid = i.indexrelid
-                                                                 JOIN pg_am m ON m.oid = c.relam
-                                                                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-                                                                 WHERE i.indrelid = '"Trades"'::regclass AND a.attname = 'Timestamp'
-                                                                 """);
-            Assert.Equal("IX_Trades_Timestamp_Brin brin", await timeIndex.ExecuteScalarAsync(cancellationToken));
+            // One index replaces those of earlier versions.
+            await using var indexes = dataSource.CreateCommand("""
+                                                               SELECT string_agg(indexrelid::regclass::text, ',')
+                                                               FROM pg_index
+                                                               WHERE indrelid = '"Trades"'::regclass AND NOT indisunique
+                                                               """);
+            Assert.Equal("\"IX_Trades_Timestamp_Symbol\"", await indexes.ExecuteScalarAsync(cancellationToken));
 
-            // PostgreSQL's own summaries fall behind under load and flood its log.
-            await using var ownSummaries = dataSource.CreateCommand(
-                """SELECT 'autosummarize=off' = ANY(reloptions) FROM pg_class WHERE relname = 'IX_Trades_Timestamp_Brin'""");
-            Assert.Equal(true, await ownSummaries.ExecuteScalarAsync(cancellationToken));
+            // With a volatile default COPY would insert row by row. The time must still be that of the
+            // row and not, as with now(), that of the transaction.
+            await using var time = dataSource.CreateCommand("""
+                                                            SELECT bool_and(p.provolatile <> 'v') AND min("InsertedAt") < max("InsertedAt")
+                                                            FROM pg_attrdef d
+                                                            JOIN pg_depend r ON r.classid = 'pg_attrdef'::regclass AND r.objid = d.oid
+                                                                AND r.refclassid = 'pg_proc'::regclass
+                                                            JOIN pg_proc p ON p.oid = r.refobjid, "Trades"
+                                                            WHERE d.adrelid = '"Trades"'::regclass AND "LogId" = 9
+                                                            """);
+            Assert.Equal(start > 1, await time.ExecuteScalarAsync(cancellationToken));
         }
-    }
-
-    [Fact]
-    public async Task TimeIndex_ShouldBeUpdatedUnlessAVacuumIsRunning()
-    {
-        var cancellationToken = TestContext.Current.CancellationToken;
-        await using var services = CreateStorageServices();
-        var dataSource = services.GetRequiredService<NpgsqlDataSource>();
-        var (worker, _, subscribed) = CreateWorker(services);
-        await worker.StartAsync(cancellationToken);
-        await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
-        await worker.StopAsync(cancellationToken);
-
-        // Far more than the 32 pages that one entry of the index covers.
-        await using (var fill = dataSource.CreateCommand("""
-                                                         INSERT INTO "Trades" ("TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp")
-                                                         SELECT i, 1, 2, 100, 10, 'EURUSD', i FROM generate_series(1, 20000) i
-                                                         """))
-        {
-            await fill.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
-        await using (var vacuum = await conn.BeginTransactionAsync(cancellationToken))
-        {
-            await using var takeVacuumLock = new NpgsqlCommand(
-                """LOCK TABLE "Trades" IN SHARE UPDATE EXCLUSIVE MODE""", conn, vacuum);
-            await takeVacuumLock.ExecuteNonQueryAsync(cancellationToken);
-
-            var blocked = await Assert.ThrowsAsync<PostgresException>(
-                () => Worker.SummarizeTimeIndexAsync(dataSource, cancellationToken));
-            Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked.SqlState);
-        }
-
-        await Worker.SummarizeTimeIndexAsync(dataSource, cancellationToken);
-
-        await using var remaining = dataSource.CreateCommand(
-            """SELECT brin_summarize_new_values('"IX_Trades_Timestamp_Brin"')""");
-        Assert.Equal(0, await remaining.ExecuteScalarAsync(cancellationToken));
     }
 
     private static TradeBatchRow Trade(long id) =>
