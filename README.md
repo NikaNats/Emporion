@@ -21,7 +21,7 @@ Reading orders, matching them and writing the trades to Kafka allocates about 0.
 
 ## 🎯 Overview
 
-Emporion simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database, with the orders and cancels of the simulated market participants: the whole system, from Kafka to rows in PostgreSQL, handles **~1.7 million messages per second**; the engine alone reads, matches and writes trades back to Kafka at **~4.0 million messages per second**; a limit order takes **~100 ns** in the order book (median); and a trade is in PostgreSQL **~2.2 ms** after its order was created (median, at 11,300 messages per second; 99.9% within 11 ms). gRPC clients that send orders in batches get **~1.9 million orders per second** executed and acknowledged. See [Performance Metrics](#-performance-metrics) for ranges and [BENCHMARKS.md](BENCHMARKS.md) for methods.
+Emporion simulates an electronic trading ecosystem. Measured on .NET 11 on a 4-vCPU cloud container that also runs the broker and the database, with the orders and cancels of the simulated market participants: the whole system, from Kafka to rows in PostgreSQL, handles **~1.8 million messages per second**; the engine alone reads, matches and writes trades back to Kafka at **~4.2 million messages per second**; a limit order takes **~100 ns** in the order book (median); and a trade is in PostgreSQL **~1.8 ms** after its order was created (median, at 11,300 messages per second; 99.9% within 5.4 ms). gRPC clients that send orders in batches get **~1.9 million orders per second** executed and acknowledged. See [Performance Metrics](#-performance-metrics) for ranges and [BENCHMARKS.md](BENCHMARKS.md) for methods.
 
 The system employs zero-allocation matching algorithms, lock-free data structures, and event-driven architecture to maintain performance, durability, and observability.
 
@@ -163,7 +163,7 @@ public void ProcessOrder(Order order, TradeCallback onTrade)
 - **Read-Ahead**: Consumers buffer about 100,000 messages and at most 16 MB. With librdkafka's defaults, fetching pauses for a second once the buffer is full, which capped the engine at about 167,000 orders per second. Here it pauses for 1 ms.
 - **Batch Processing**: TradeProcessor stores up to 10,000 trades per batch and up to four full batches at once. Under light load there are at most two batches at a time, and a trade never waits for a batch to fill. Tickers and Kafka offsets are released in the order the trades were read, whichever batch finishes first.
 - **Shared Waiting for the Disk**: A batch is committed without waiting until PostgreSQL has it on disk (`synchronous_commit = off`). Every 100 ms, or after 50,000 trades, one small transaction does wait and thereby confirms everything before it (`DiskConfirmation`). Only then do Kafka's offsets move on. See [When PostgreSQL crashes](#when-postgresql-crashes).
-- **PostgreSQL Binary COPY**: Batches are copied straight into the `Trades` table, without EF Core or a staging table. Trades are written into this format as they are read from Kafka, straight into a reused buffer that is then sent as a whole. After a crash a batch can hold trades that are already stored: the unique index then rejects it as a whole, and it is stored again through a staging table that skips the repeats. The unique index on (`LogId`, `TradeId`) is also the primary key, and the rows of a batch are sorted by trade ID so that its pages fill up. There is only one more index, a small BRIN index on `Timestamp`, see [TradeProcessor Settings](#tradeprocessor-settings). The default of `InsertedAt` is declared so that PostgreSQL can write rows a page at a time instead of one by one. At startup the service sends a few batches into temporary tables, so that the first trades find open connections and compiled code.
+- **PostgreSQL Binary COPY**: Batches are copied straight into the `Trades` table, without EF Core or a staging table. Trades are written into this format as they are read from Kafka, straight into a reused buffer that is then sent as a whole. After a crash a batch can hold trades that are already stored: the unique index then rejects it as a whole, and it is stored again through a staging table that skips the repeats. The unique index on (`LogId`, `TradeId`) is also the primary key, and the rows of a batch are sorted by trade ID so that its pages fill up. There is only one more index, a small BRIN index on `Timestamp`, see [TradeProcessor Settings](#tradeprocessor-settings). The default of `InsertedAt` is declared so that PostgreSQL can write rows a page at a time instead of one by one. At startup the service sends a few batches into temporary tables, so that the first trades find open connections and compiled code. After each batch the next `COPY` is started in advance on the same connection (`TradeImports`), which saves a round trip per batch.
 - **Kafka Optimization**:
   - LZ4 compression for network efficiency.
   - Orders and trades are produced with `Acks.All` and idempotence, so a repeated request cannot change their sequence: a cancel that overtook its order would miss it.
@@ -212,17 +212,17 @@ Medians of repeated runs, with the range in brackets, on .NET 11.0.1 (Linux) in 
 
 ### With the simulated market participants
 
-Measured 2026-12-27 (the engine's inner values in the last five rows 2026-12-25) with what the current MarketMaker sends: market makers that keep replacing their quotes, and traders. Of 100 messages 32 are cancels, 36 limit orders, 25 market orders and 6 immediate-or-cancel orders, in three instruments. They cause 42 trades. The database is PostgreSQL 18.7, the version line that AppHost starts; all earlier rounds were measured with PostgreSQL 16.
+Measured 2026-12-27 (the engine's inner values in the last five rows 2026-12-25) with what the current MarketMaker sends: market makers that keep replacing their quotes, and traders. Of 100 messages 32 are cancels, 36 limit orders, 25 market orders and 6 immediate-or-cancel orders, in three instruments. They cause 42 trades. The database is PostgreSQL 18.7, the version line that AppHost starts; the two latest rounds use it, all earlier ones PostgreSQL 16.
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| **Whole system, sustained** | ~1,721,000 messages/sec (1,620,000–1,902,000) | 16,000,000 waiting messages through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, five runs |
-| **Whole system, short run** | ~1,538,000 messages/sec (1,318,000–1,666,000) | The same with 4,000,000 messages, right after the start, ten runs |
-| **Kafka to Kafka, sustained** | ~3,955,000 messages/sec (3,812,000–4,367,000) | The engine alone with 16,000,000 messages, snapshots on, five runs |
-| **Kafka to Kafka, short run** | ~3,619,000 messages/sec (2,966,000–4,416,000) | The same with 4,000,000 messages, right after the start |
-| **Kafka to PostgreSQL, sustained** | ~1,003,000 trades/sec (931,000–1,010,000) | TradeProcessor alone with 6,640,044 trades; 901,000 (785,000–1,010,000) in the short run |
-| **Order → DB latency (p50/p99/p99.9)** | 2.2 / 4.3 / 11 ms | At 11,300 messages/sec, from creating the order to the trade's row in PostgreSQL; excludes the commit |
-| **The same at ten times the load** | 2.6 / 8.1 / 23 ms | At 101,000 messages/sec, 43,000 trades/sec |
+| **Whole system, sustained** | ~1,800,000 messages/sec (1,732,000–1,867,000) | 16,000,000 waiting messages through Kafka, engine, Kafka, TradeProcessor and PostgreSQL, five runs |
+| **Whole system, short run** | ~1,966,000 messages/sec (1,643,000–2,062,000) | The same with 4,000,000 messages, right after the start, five runs |
+| **Kafka to Kafka, sustained** | ~4,205,000 messages/sec (3,942,000–4,777,000) | The engine alone with 16,000,000 messages, snapshots on, five runs |
+| **Kafka to Kafka, short run** | ~4,493,000 messages/sec (4,227,000–5,541,000) | The same with 4,000,000 messages, right after the start |
+| **Kafka to PostgreSQL, sustained** | ~1,038,000 trades/sec (962,000–1,157,000) | TradeProcessor alone with 6,640,044 trades; 1,151,000 (1,007,000–1,181,000) in the short run |
+| **Order → DB latency (p50/p99/p99.9)** | 1.8 / 2.7 / 5.4 ms | At 11,300 messages/sec, from creating the order to the trade's row in PostgreSQL; excludes the commit. Orders only carry whole milliseconds, so these values are about 0.5 ms too high |
+| **The same at ten times the load** | 2.3 / 5.6 / 17 ms | At 101,000 messages/sec, 43,000 trades/sec |
 | **Matching thread** | ~4.2 M messages/sec (3.3–4.6 M) | Risk check, matching and trade messages, fed from memory; without Kafka and protobuf |
 | **Order books alone** | ~10.9 M messages/sec (10.1–12.4 M) | About 92 ns per message |
 | **One limit order in the book (p50/p99/p99.9)** | 99 / 383 / 662 ns | Each timed on its own, includes about 20 ns for reading the clock |
@@ -233,20 +233,22 @@ Measured 2026-12-27 (the engine's inner values in the last five rows 2026-12-25)
 
 ### Latest round, before and after
 
-**Before** is commit `7d65170`. Same machine, alternating, five runs per version with 16,000,000 messages, both with PostgreSQL 18:
+**Before** is commit `dd30deb`. Same machine, alternating, five runs per version:
 
-| TradeProcessor | Before | After |
+| | Before | After |
 |---|---:|---:|
-| Processor time for 6,640,044 trades | 9.1 s (8.7–9.8) | 7.3 s (7.2–7.5) |
-| Peak memory at full load | 265 MB (258–280) | 236 MB (229–246) |
-| Trades stored per second | 962,000 (908,000–1,031,000) | 1,003,000 (931,000–1,010,000) |
+| Order → database, median at 11,300 messages/s | 2.19 ms (2.04–2.30) | 1.78 ms (1.77–2.01) |
+| Order → database, p99 at 11,300 messages/s | 3.9 ms (3.3–5.4) | 2.7 ms (2.6–3.4) |
+| Order → database, p99.9 at 11,300 messages/s | 11.3 ms (7.1–15.1) | 5.4 ms (4.8–7.8) |
+| Match → database, median at 11,300 messages/s | 0.88 ms (0.78–0.93) | 0.60 ms (0.57–0.70) |
+| Processor use at 101,000 messages/s, the three services | 76% of a core | 52% of a core |
 
-- **Every trade is copied less often.** It used to pass through a list, a queue with a lock for every trade, and a batch before it was encoded for PostgreSQL. Now a whole Kafka message is written into the next batch at once, in PostgreSQL's format.
-- **Trades are confirmed to be on disk after at most 50,000 instead of 100,000**, so fewer copies of them are kept.
+- **The database is asked before there is anything to store.** TradeProcessor starts the next `COPY` as soon as a batch is done, so new trades are sent at once instead of after another round trip. If no trade follows within about a second, it is ended.
+- **MarketMaker sends all orders that are due in one go.** Kafka's client sends nothing more for a partition while five messages are unconfirmed, so orders waited for the broker's answer. The fewer, larger messages also save every service, Kafka and PostgreSQL work. This part concerns the simulated participants: your own producers gain the same only if they do it as well.
 
-**What did not change:** latency, and the throughput of the whole system (1,666,000 before and 1,721,000 after, but the ranges overlap almost completely; in short runs both are at 1,535,000). All processes share four processor cores here, and PostgreSQL uses the largest share of them.
+**What did not change:** throughput at full load. The whole system handled 1,889,000 messages/s before and 1,800,000 after in the long runs, 1,715,000 and 1,966,000 in the short ones; all of these ranges overlap.
 
-The rounds before (no waiting for the disk and faster gRPC batches; code that is optimized from the first calls; smaller indexes in PostgreSQL; several orders per message; several trades per message) are in [BENCHMARKS.md](BENCHMARKS.md).
+The rounds before (less processor time and memory in TradeProcessor; no waiting for the disk and faster gRPC batches; code that is optimized from the first calls; smaller indexes in PostgreSQL; several orders per message; several trades per message) are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Measured earlier, with random orders
 
@@ -270,9 +272,9 @@ Measured for 20 seconds after 15 seconds of warm-up, share of one CPU core and m
 
 | Service | 11,300 messages/s | 101,000 messages/s |
 |---|---:|---:|
-| MatchingEngine | 15.2%, 139 MB | 24.6%, 140 MB |
-| TradeProcessor | 18.0%, 147 MB | 26.5%, 153 MB |
-| MarketMaker | 16.3%, 183 MB | 30.0%, 212 MB |
+| MatchingEngine | 11.3%, 138 MB | 17.7%, 143 MB |
+| TradeProcessor | 13.7%, 153 MB | 16.9%, 161 MB |
+| MarketMaker | 11.2%, 185 MB | 16.9%, 215 MB |
 
 MarketMaker sends a batch every millisecond here instead of every 10 ms, its default.
 
@@ -380,7 +382,7 @@ Emporion/
   | Informed traders | Know the fair value and take quotes that are out of date |
 - Reads the `trades` topic, so participants know the last price and their own fills. On shutdown it cancels all of its orders.
 - Uses Snowflake IDs and symbol-based partition keys.
-- Encodes orders in place and sends them in batches, almost without allocating.
+- Encodes orders in place and sends all that are due together, almost without allocating.
 - Publishes to the `orders` Kafka topic.
 - Load is set by `MarketMaker:BatchSize` (100) and `MarketMaker:BatchIntervalMs` (10; 0 removes the throttle), cancels included. The load is kept even where the system's timer is coarser than the interval. `MarketMaker:Seed` makes the decisions repeatable, apart from when trades arrive.
 
@@ -664,6 +666,7 @@ The VSTest-only `--logger` option is not supported by the repository's MTP confi
 - ✅ gRPC acks including immediate client half-close, unknown/empty symbol rejection
 - ✅ Redis-after-commit, transient retry, per-symbol pooling/coalescing
 - ✅ Overlapping database batches: every trade stored once, offsets released in order, nothing lost when one batch fails
+- ✅ Imports that are started in advance: repeats, a lost connection, and none left open without trades
 - ✅ A Kafka message is never split between two database batches, and a slow database holds the reader back
 - ✅ Trades that a crashed database may have lost are stored again before their offsets are released
 - ✅ Primitive order map (collisions/backward-shift/churn, growth against a dictionary), ring-buffer growth/wrap-around and FIFO advancement
