@@ -83,6 +83,18 @@ internal sealed class TradeCopyBuffer
         Rows++;
     }
 
+    /// <summary>Adds all rows of another buffer.</summary>
+    public void Append(TradeCopyBuffer other)
+    {
+        var rows = other._data.AsSpan(Header.Length, other._length - Header.Length);
+        if (_data.Length - _length < rows.Length + sizeof(short))
+            Array.Resize(ref _data, Math.Max(_data.Length * 2, _length + rows.Length + sizeof(short)));
+
+        rows.CopyTo(_data.AsSpan(_length));
+        _length += rows.Length;
+        Rows += other.Rows;
+    }
+
     /// <summary>The whole import, end marker included. Valid until the buffer changes.</summary>
     public ReadOnlyMemory<byte> Complete()
     {
