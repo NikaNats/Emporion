@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
+using Emporion.Protos;
 
 namespace Emporion.TradeProcessor.Data;
 
@@ -43,6 +44,9 @@ internal sealed class TradeCopyBuffer
 
     public int Rows { get; private set; }
 
+    /// <summary>Where the next row will start.</summary>
+    public int Length => _length;
+
     public void Clear()
     {
         Header.CopyTo(_data);
@@ -50,7 +54,7 @@ internal sealed class TradeCopyBuffer
         Rows = 0;
     }
 
-    public void Add(in TradeBatchRow row)
+    public void Add(in TradeMessage row)
     {
         if (!ReferenceEquals(row.Symbol, _symbol))
         {
@@ -66,7 +70,7 @@ internal sealed class TradeCopyBuffer
         BinaryPrimitives.WriteInt16BigEndian(target, ColumnCount);
         target = target[sizeof(short)..];
         WriteBigint(ref target, row.LogId);
-        WriteBigint(ref target, row.TradeId);
+        WriteBigint(ref target, row.Id);
         WriteBigint(ref target, row.MakerOrderId);
         WriteBigint(ref target, row.TakerOrderId);
         WriteBigint(ref target, row.MakerAccountId);
@@ -85,14 +89,17 @@ internal sealed class TradeCopyBuffer
 
     /// <summary>Adds all rows of another buffer.</summary>
     public void Append(TradeCopyBuffer other)
-    {
-        var rows = other._data.AsSpan(Header.Length, other._length - Header.Length);
-        if (_data.Length - _length < rows.Length + sizeof(short))
-            Array.Resize(ref _data, Math.Max(_data.Length * 2, _length + rows.Length + sizeof(short)));
+        => Append(other, Header.Length, other._length - Header.Length, other.Rows);
 
-        rows.CopyTo(_data.AsSpan(_length));
-        _length += rows.Length;
-        Rows += other.Rows;
+    /// <summary>Adds some rows of another buffer, which start at <paramref name="start" />.</summary>
+    public void Append(TradeCopyBuffer other, int start, int length, int rows)
+    {
+        if (_data.Length - _length < length + sizeof(short))
+            Array.Resize(ref _data, Math.Max(_data.Length * 2, _length + length + sizeof(short)));
+
+        other._data.AsSpan(start, length).CopyTo(_data.AsSpan(_length));
+        _length += length;
+        Rows += rows;
     }
 
     /// <summary>The whole import, end marker included. Valid until the buffer changes.</summary>

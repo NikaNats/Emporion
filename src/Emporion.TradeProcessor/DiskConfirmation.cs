@@ -22,7 +22,7 @@ internal sealed class DiskConfirmation(
     ILogger logger)
 {
     /// <summary>At this number of waiting trades the next batch has to wait for the disk after all.</summary>
-    private const int MaxTrades = 100_000;
+    private const int MaxTrades = 50_000;
 
     private const int MaxAttempts = 5;
 
@@ -31,7 +31,8 @@ internal sealed class DiskConfirmation(
 
     private sealed class Trades
     {
-        public TradeCopyBuffer Rows { get; } = new(1_000);
+        // Room for one more batch. Memory that is never written to costs nothing.
+        public TradeCopyBuffer Rows { get; } = new(MaxTrades + 12_000);
         public Dictionary<int, long> Offsets { get; } = [];
 
         /// <summary>The oldest session that was open when one of the trades was stored.</summary>
