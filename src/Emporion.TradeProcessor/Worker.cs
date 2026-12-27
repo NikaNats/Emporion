@@ -115,6 +115,9 @@ public sealed class Worker : BackgroundService
     /// <summary>Measured: four store more trades per second than three, a fifth adds nothing.</summary>
     private const int MaxBatchesInFlight = 4;
 
+    /// <summary>With two, a new trade rarely waits until the commit of the trades before it is on disk.</summary>
+    private const int MaxPartialBatchesInFlight = 2;
+
     /// <summary>Enough to fill the next batches; the Kafka client buffers far more on its own.</summary>
     private const int QueueCapacity = 4 * BatchSize;
 
@@ -609,9 +612,9 @@ public sealed class Worker : BackgroundService
     }
 
     /// <summary>
-    ///     Stores trades in batches. While one batch is being stored the next ones may start, but only
-    ///     full ones: under light load a trade waits for the running batch and shares the next. Batches
-    ///     are released in the order in which they were read, whichever finishes first.
+    ///     Stores trades in batches. While <see cref="MaxPartialBatchesInFlight" /> batches are being stored
+    ///     only full ones may start: under light load a trade then waits for the oldest and shares the
+    ///     next. Batches are released in the order in which they were read, whichever finishes first.
     /// </summary>
     private async Task DbBatchWriterLoopAsync(
         CancellationToken stoppingToken,
@@ -622,6 +625,7 @@ public sealed class Worker : BackgroundService
         // First in, first out: a partly filled batch stays in front until it is stored.
         Queue<TradeBatch> idle = [with(MaxBatchesInFlight)];
         for (var i = 0; i < MaxBatchesInFlight; i++) idle.Enqueue(new TradeBatch(BatchSize));
+        Task<bool>? moreTrades = null;
 
         async Task ReleaseOldestAsync()
         {
@@ -637,26 +641,36 @@ public sealed class Worker : BackgroundService
             // Drain until the channel is completed so in-flight items are flushed on graceful shutdown.
             while (true)
             {
-                if (idle.Count == 0) await ReleaseOldestAsync().ConfigureAwait(false);
+                while (idle.Count == 0 || (inFlight.TryPeek(out var oldest) && oldest.Inserted.IsCompleted))
+                    await ReleaseOldestAsync().ConfigureAwait(false);
 
                 var next = idle.Peek();
                 Fill(next, _tradeChannel.Reader);
 
-                if (next.Items.Count < BatchSize && inFlight.Count > 0)
+                if (next.Items.Count == 0)
                 {
-                    await ReleaseOldestAsync().ConfigureAwait(false);
+                    // The oldest batch is released as soon as it is stored, even if no trade follows.
+                    moreTrades ??= _tradeChannel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+                    if (inFlight.Count > 0)
+                        await Task.WhenAny(moreTrades, inFlight.Peek().Inserted).ConfigureAwait(false);
+                    if (inFlight.Count > 0 && !moreTrades.IsCompleted) continue;
+
+                    if (!await moreTrades.ConfigureAwait(false)) break;
+                    moreTrades = null;
                     continue;
                 }
 
-                if (next.Items.Count == 0)
+                if (next.Items.Count < BatchSize && inFlight.Count >= MaxPartialBatchesInFlight)
                 {
-                    if (!await _tradeChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false)) break;
+                    await ReleaseOldestAsync().ConfigureAwait(false);
                     continue;
                 }
 
                 idle.Dequeue();
                 inFlight.Enqueue((next, PersistBatchAsync(dataSource, next, stoppingToken)));
             }
+
+            while (inFlight.Count > 0) await ReleaseOldestAsync().ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {

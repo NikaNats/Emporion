@@ -19,7 +19,10 @@ public class TradeProcessorRegistrationTests
         // directly for COPY FROM STDIN, so the registration must exist independently.
         using var provider = BuildServices();
 
-        provider.GetRequiredService<NpgsqlDataSource>().Should().NotBeNull();
+        // Each batch opens a pooled connection, which would otherwise start with DISCARD ALL.
+        var settings = new NpgsqlConnectionStringBuilder(
+            provider.GetRequiredService<NpgsqlDataSource>().ConnectionString);
+        settings.NoResetOnClose.Should().BeTrue();
     }
 
     [Fact]

@@ -12,6 +12,12 @@
 	</PropertyGroup>
 
 	<ItemGroup>
+		<!-- Optimizing starts with the first calls. By default it waits until no new code has run for 100 ms,
+		     which held up the first seconds of a start under load, see BENCHMARKS.md. -->
+		<RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountingDelayMs" Value="0" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<PackageReference Include="Aspire.Confluent.Kafka" />
 		<PackageReference Include="Aspire.StackExchange.Redis" />
 		<PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
