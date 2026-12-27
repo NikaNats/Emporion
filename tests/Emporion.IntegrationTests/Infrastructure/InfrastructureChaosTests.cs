@@ -1,4 +1,5 @@
 ﻿using System.Collections.Concurrent;
+using System.Diagnostics;
 using Confluent.Kafka;
 using Emporion.Protos;
 using Emporion.TradeProcessor;
@@ -183,13 +184,12 @@ public class InfrastructureChaosTests : IAsyncLifetime
         // consumer has subscribed (EventId 302) before we pause PostgreSQL.
         await subscribed.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
 
-        var record = new TradeBatchRow(
-            1, 1, 2, 10050, 10, "EURUSD", DateTime.UtcNow.Ticks);
+        var record = Trade(1) with { LogId = 0 };
 
         await _postgresContainer.PauseAsync(cancellationToken);
 
         // No reflection: feed the real batch pipeline through its test seam.
-        await worker.EnqueueWorkItemForTest(new TradeWorkItem(record, 0, 1));
+        await worker.AddMessageForTest([record], 0, 1);
 
         // Deterministic proof the worker actually hit a transient failure and entered
         // retry backoff before the database is brought back online.
@@ -207,10 +207,9 @@ public class InfrastructureChaosTests : IAsyncLifetime
 
         // The table was created by an older version, so this also covers the schema upgrade: a repeat
         // of the same trade is dropped, the same ID in another order log is a different trade.
-        await worker.EnqueueWorkItemForTest(new TradeWorkItem(record, 0, 2));
-        await worker.EnqueueWorkItemForTest(new TradeWorkItem(
-            record with { LogId = 5, MakerAccountId = 7, TakerAccountId = 8 },
-            0, 3));
+        await worker.AddMessageForTest([record], 0, 2);
+        await worker.AddMessageForTest(
+            [record with { LogId = 5, MakerAccountId = 7, TakerAccountId = 8 }], 0, 3);
         await WaitUntilAsync(async () =>
         {
             using var scope = serviceProvider.CreateScope();
@@ -243,13 +242,13 @@ public class InfrastructureChaosTests : IAsyncLifetime
         long offset = 0;
         for (var id = 1; id <= trades; id++)
         {
-            if (id == unreadableAt) await worker.EnqueueWorkItemForTest(TradeWorkItem.Skip(0, offset++));
-            await worker.EnqueueWorkItemForTest(new TradeWorkItem(Trade(id), 0, offset++));
+            if (id == unreadableAt) await worker.AddMessageForTest([], 0, offset++);
+            await worker.AddMessageForTest([Trade(id)], 0, offset++);
         }
 
         // An engine that restarts after a crash writes its latest trades again, then new ones.
         for (var id = trades - repeated + 1; id <= trades + 100; id++)
-            await worker.EnqueueWorkItemForTest(new TradeWorkItem(Trade(id), 0, offset++));
+            await worker.AddMessageForTest([Trade(id)], 0, offset++);
 
         await WaitUntilAsync(
             () => Task.FromResult(storedOffsets.LastOrDefault() == offset),
@@ -282,7 +281,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
         var feeding = Task.Run(async () =>
         {
             for (var id = 1; id <= trades; id++)
-                await worker.EnqueueWorkItemForTest(new TradeWorkItem(Trade(id), 0, id));
+                await worker.AddMessageForTest([Trade(id)], 0, id);
         }, cancellationToken);
 
         var run = async () => await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(60), cancellationToken);
@@ -303,7 +302,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
         await restarted.StartAsync(cancellationToken);
         await resubscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
         for (var id = resumeAt; id <= trades; id++)
-            await restarted.EnqueueWorkItemForTest(new TradeWorkItem(Trade(id), 0, id));
+            await restarted.AddMessageForTest([Trade(id)], 0, id);
 
         await WaitUntilAsync(
             () => Task.FromResult(restartedOffsets.LastOrDefault() == trades + 1),
@@ -318,17 +317,19 @@ public class InfrastructureChaosTests : IAsyncLifetime
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         string[] symbols = ["EURUSD", "", "ლარი", new string('x', 5_000), "BTCUSD"];
-        var trades = Enumerable.Range(0, 2_000).Select(i => new TradeBatchRow(
-            TradeId: i, MakerOrderId: -i, TakerOrderId: long.MaxValue - i, Price: long.MinValue + i, Quantity: 10 + i,
-            Symbol: symbols[i % symbols.Length], Timestamp: 1_000_000 + i, LogId: 3, MakerAccountId: 20_000 + i,
-            TakerAccountId: 40_000 + i)).ToList();
+        var trades = Enumerable.Range(0, 2_000).Select(i => new TradeMessage
+        {
+            Id = i, MakerOrderId = -i, TakerOrderId = long.MaxValue - i, Price = long.MinValue + i, Quantity = 10 + i,
+            Symbol = symbols[i % symbols.Length], Timestamp = 1_000_000 + i, LogId = 3, MakerAccountId = 20_000 + i,
+            TakerAccountId = 40_000 + i
+        }).ToList();
 
         await using var services = CreateStorageServices();
         var (worker, storedOffsets, subscribed) = CreateWorker(services);
         await worker.StartAsync(cancellationToken);
         await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
         for (var i = 0; i < trades.Count; i++)
-            await worker.EnqueueWorkItemForTest(new TradeWorkItem(trades[i], 0, i));
+            await worker.AddMessageForTest([trades[i]], 0, i);
         await WaitUntilAsync(
             () => Task.FromResult(storedOffsets.LastOrDefault() == trades.Count),
             TimeSpan.FromSeconds(60), cancellationToken);
@@ -337,9 +338,12 @@ public class InfrastructureChaosTests : IAsyncLifetime
         using var scope = services.CreateScope();
         var stored = await scope.ServiceProvider.GetRequiredService<TradeDbContext>().Trades
             .OrderBy(t => t.TradeId)
-            .Select(t => new TradeBatchRow(
-                t.TradeId, t.MakerOrderId, t.TakerOrderId, t.Price, t.Quantity, t.Symbol, t.Timestamp, t.LogId,
-                t.MakerAccountId, t.TakerAccountId))
+            .Select(t => new TradeMessage
+            {
+                Id = t.TradeId, MakerOrderId = t.MakerOrderId, TakerOrderId = t.TakerOrderId, Price = t.Price,
+                Quantity = t.Quantity, Symbol = t.Symbol, Timestamp = t.Timestamp, LogId = t.LogId,
+                MakerAccountId = t.MakerAccountId, TakerAccountId = t.TakerAccountId
+            })
             .ToListAsync(cancellationToken);
         Assert.Equal(trades, stored);
     }
@@ -388,7 +392,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
             var (worker, storedOffsets, subscribed) = CreateWorker(services);
             await worker.StartAsync(cancellationToken);
             await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
-            await worker.EnqueueWorkItemForTest(new TradeWorkItem(Trade(start), 0, start));
+            await worker.AddMessageForTest([Trade(start)], 0, start);
             await WaitUntilAsync(
                 () => Task.FromResult(!storedOffsets.IsEmpty), TimeSpan.FromSeconds(30), cancellationToken);
             await worker.StopAsync(cancellationToken);
@@ -442,7 +446,7 @@ public class InfrastructureChaosTests : IAsyncLifetime
             await worker.StartAsync(cancellationToken);
             await subscribed.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
             var trade = Trade(++id);
-            await worker.EnqueueWorkItemForTest(new TradeWorkItem(trade, 0, id));
+            await worker.AddMessageForTest([trade], 0, id);
             await WaitUntilAsync(
                 () => Task.FromResult(!storedOffsets.IsEmpty), TimeSpan.FromSeconds(30), cancellationToken);
             if (expected == "brin") await Worker.SummarizeTimeIndexAsync(dataSource, cancellationToken);
@@ -483,9 +487,8 @@ public class InfrastructureChaosTests : IAsyncLifetime
 
         async Task StoreAsync(int partition, long offset, int session)
         {
-            var batch = new Emporion.TradeProcessor.TradeBatch(2) { Offsets = { [partition] = offset } };
-            batch.Items.Add(new TradeWorkItem(Trade(offset), partition, offset));
-            batch.Items.Add(new TradeWorkItem(Trade(offset + 1), partition, offset));
+            var batch = new Emporion.TradeProcessor.TradeBatch(2);
+            batch.Add([Trade(offset), Trade(offset + 1)], partition, offset, default(ActivityContext));
             batch.Encode();
             await confirmation.AddAsync(batch, session);
         }
@@ -518,8 +521,11 @@ public class InfrastructureChaosTests : IAsyncLifetime
         await Assert.ThrowsAsync<InvalidOperationException>(() => StoreAsync(0, 12, session: 2));
     }
 
-    private static TradeBatchRow Trade(long id) =>
-        new(id, id * 2, id * 2 + 1, 10050, 10, "EURUSD", DateTime.UtcNow.Ticks, LogId: 9);
+    private static TradeMessage Trade(long id) => new()
+    {
+        Id = id, MakerOrderId = id * 2, TakerOrderId = id * 2 + 1, Price = 10050, Quantity = 10, Symbol = "EURUSD",
+        Timestamp = DateTime.UtcNow.Ticks, LogId = 9
+    };
 
     private ServiceProvider CreateStorageServices()
     {

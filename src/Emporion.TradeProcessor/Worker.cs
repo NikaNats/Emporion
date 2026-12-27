@@ -2,8 +2,6 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net.Sockets;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using Confluent.Kafka;
 using Emporion.Protos;
@@ -14,86 +12,6 @@ using Npgsql;
 using StackExchange.Redis;
 
 namespace Emporion.TradeProcessor;
-
-/// <param name="Offset">
-///     Up to where the partition is finished once this item is stored. Kafka's offsets count messages, so
-///     only the last trade of a message carries the offset of that message. The trades before it carry the
-///     previous one: a batch may end in the middle of a message, and the rest must be read again after a crash.
-/// </param>
-public readonly record struct TradeWorkItem(
-    TradeBatchRow? Record,
-    int Partition,
-    long Offset,
-    ActivityContext TraceContext = default)
-{
-    public static TradeWorkItem Skip(int partition, long offset) => new(null, partition, offset);
-
-    /// <summary>Adds the trades of one message.</summary>
-    internal static void AddMessage(
-        List<TradeWorkItem> items,
-        ReadOnlySpan<TradeMessage> trades,
-        int partition,
-        long offset,
-        ActivityContext traceContext)
-    {
-        for (var i = 0; i < trades.Length; i++)
-            items.Add(new TradeWorkItem(
-                TradeBatchRow.FromMessage(in trades[i]),
-                partition,
-                i == trades.Length - 1 ? offset : offset - 1,
-                traceContext));
-    }
-}
-
-/// <summary>Trades that are stored together, and the last offset of each partition among them.</summary>
-internal sealed class TradeBatch(int capacity)
-{
-    public List<TradeWorkItem> Items { get; } = [with(capacity)];
-    public Dictionary<int, long> Offsets { get; } = [];
-    public bool HasRecords { get; set; }
-    public TradeCopyBuffer CopyData { get; } = new(capacity);
-
-    // Only used while encoding; as long as the largest batch so far.
-    private long[] _tradeIds = [];
-    private int[] _positions = [];
-
-    /// <summary>
-    ///     Encodes the trades in the order of their IDs. They arrive grouped by instrument; PostgreSQL then
-    ///     had to split half-filled index pages, and the index grew by a quarter more.
-    /// </summary>
-    public void Encode()
-    {
-        CopyData.Clear();
-        if (_tradeIds.Length < Items.Count)
-        {
-            _tradeIds = new long[Math.Max(Items.Count, capacity)];
-            _positions = new int[_tradeIds.Length];
-        }
-
-        // A poison-pill marker has no record. It is part of the batch so that its offset is
-        // released together with the records before it.
-        var items = CollectionsMarshal.AsSpan(Items);
-        var count = 0;
-        for (var i = 0; i < items.Length; i++)
-            if (items[i].Record is { } record)
-            {
-                _tradeIds[count] = record.TradeId;
-                _positions[count++] = i;
-            }
-
-        Array.Sort(_tradeIds, _positions, 0, count);
-        foreach (var position in _positions.AsSpan(0, count))
-            CopyData.Add(items[position].Record!.Value);
-    }
-
-    public void Clear()
-    {
-        Items.Clear();
-        Offsets.Clear();
-        CopyData.Clear();
-        HasRecords = false;
-    }
-}
 
 /// <summary>The index for searches by time, setting <c>TradeProcessor:TimeIndex</c>.</summary>
 public enum TimeIndex
@@ -118,8 +36,8 @@ public sealed class Worker : BackgroundService
     /// <summary>With two, a new trade rarely waits for the commit of the trades before it.</summary>
     private const int MaxPartialBatchesInFlight = 2;
 
-    /// <summary>Enough to fill the next batches; the Kafka client buffers far more on its own.</summary>
-    private const int QueueCapacity = 4 * BatchSize;
+    /// <summary>One more is being filled and one is waiting; the Kafka client buffers far more on its own.</summary>
+    private const int Batches = MaxBatchesInFlight + 2;
 
     private const string Topic = "trades";
 
@@ -157,9 +75,6 @@ public sealed class Worker : BackgroundService
     private readonly IConnectionMultiplexer _redis;
     private readonly Channel<(string Symbol, long Price)> _redisChannel;
 
-    // Newest price per symbol of the batch being published (owned by the DB writer loop).
-    private readonly Dictionary<string, long> _latestPrices = [with(StringComparer.Ordinal)];
-
     private readonly TimeIndex _timeIndex;
 
     // Null if every commit waits for the disk itself.
@@ -169,7 +84,7 @@ public sealed class Worker : BackgroundService
     // The last stored batch held trades that were already stored, as after a crash.
     private volatile bool _replaying;
     private readonly IServiceProvider _serviceProvider;
-    private readonly Channel<TradeWorkItem> _tradeChannel;
+    private readonly TradeInbox _inbox = new(BatchSize, Batches);
 
     public Worker(
         ILogger<Worker> logger,
@@ -193,13 +108,6 @@ public sealed class Worker : BackgroundService
                 MarkOffsetCommitted,
                 logger);
         }
-
-        _tradeChannel = Channel.CreateBounded<TradeWorkItem>(new BoundedChannelOptions(QueueCapacity)
-        {
-            FullMode = BoundedChannelFullMode.Wait,
-            SingleReader = true,
-            SingleWriter = true
-        });
 
         // The ticker is a latest-price view of already committed trades: if Redis stalls, the
         // oldest updates are discarded instead of slowing down persistence.
@@ -249,10 +157,10 @@ public sealed class Worker : BackgroundService
 
         await indexTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); // only searches depend on it
 
-        // 1. Wait for the Kafka consumer to stop reading, then complete the input channel.
+        // 1. Wait for the Kafka consumer to stop reading, then complete the inbox.
         //    A faulted loop must not skip the flush/commit/close below, so nothing throws yet.
         await consumeTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        _tradeChannel.Writer.TryComplete();
+        _inbox.Complete();
 
         // 2. Let the DB writer flush every in-flight batch and the database confirm all of them BEFORE
         //    committing offsets, and the Redis pump publish what was committed.
@@ -504,7 +412,7 @@ public sealed class Worker : BackgroundService
         {
             var batch = new TradeBatch(BatchSize);
             for (var i = 0; i < BatchSize; i++)
-                batch.Items.Add(new TradeWorkItem(new TradeBatchRow(i, 1, 2, 1, 1, "WARMUP", i), 0, i));
+                batch.Add([new TradeMessage { Id = -i, Symbol = "WARMUP" }], 0, i, default(ActivityContext));
 
             await using var conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
             for (var round = 0; round < rounds; round++)
@@ -542,7 +450,6 @@ public sealed class Worker : BackgroundService
             _consumer, new TradeLogEntryDeserializer(new SymbolCache()), KafkaTracing.IsEnabled(_config));
         if (!reader.IsNative) _logger.LogManagedConsume();
 
-        List<TradeWorkItem> workItems = [];
         var sinceLastDrain = 0;
         var drainClock = Stopwatch.StartNew();
 
@@ -571,10 +478,8 @@ public sealed class Worker : BackgroundService
                     {
                         // Redis publication happens only after the PostgreSQL commit (see
                         // PersistBatchWithRetryAsync) so clients never see phantom tickers.
-                        ToWorkItems(in logged, workItems);
-                        foreach (var workItem in workItems)
-                            if (!_tradeChannel.Writer.TryWrite(workItem))
-                                await _tradeChannel.Writer.WriteAsync(workItem, token).ConfigureAwait(false);
+                        while (!TryAddToInbox(in logged))
+                            await _inbox.WaitForRoomAsync(token).ConfigureAwait(false);
 
                         found = reader.TryRead(0, out logged);
                         DrainIfDue(force: false);
@@ -594,21 +499,16 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    private void ToWorkItems(in LoggedMessage<TradeLogEntry> logged, List<TradeWorkItem> items)
+    private bool TryAddToInbox(in LoggedMessage<TradeLogEntry> logged)
     {
-        items.Clear();
+        // An unreadable message is added without trades, so its offset is released only after every
+        // earlier trade has been committed.
         var trades = logged.Value.Trades;
+        if (!_inbox.TryAdd(trades, logged.Partition, logged.Offset, KafkaTracing.Extract(logged.Headers))) return false;
+
         if (trades.IsEmpty)
-        {
             _logger.LogKafkaConsumeWarning($"Discarding unparsable trades at {Topic} [{logged.Partition}] @{logged.Offset}");
-
-            // The skip travels through the batch channel so its offset is released only after
-            // every earlier trade has been committed.
-            items.Add(TradeWorkItem.Skip(logged.Partition, logged.Offset));
-            return;
-        }
-
-        TradeWorkItem.AddMessage(items, trades, logged.Partition, logged.Offset, KafkaTracing.Extract(logged.Headers));
+        return true;
     }
 
     private void DrainAndStoreOffsets()
@@ -649,61 +549,45 @@ public sealed class Worker : BackgroundService
     {
         var dataSource = _serviceProvider.GetRequiredService<NpgsqlDataSource>();
         var inFlight = new Queue<(TradeBatch Batch, int Session, Task<int> Inserted)>(MaxBatchesInFlight);
-        // First in, first out: a partly filled batch stays in front until it is stored.
-        Queue<TradeBatch> idle = [with(MaxBatchesInFlight)];
-        for (var i = 0; i < MaxBatchesInFlight; i++) idle.Enqueue(new TradeBatch(BatchSize));
-        Task<bool>? moreTrades = null;
+        Task? changed = null;
 
         async Task ReleaseOldestAsync()
         {
             var (batch, session, inserted) = inFlight.Peek();
             await ReleaseAsync(batch, session, await inserted.ConfigureAwait(false)).ConfigureAwait(false);
             inFlight.Dequeue();
-            batch.Clear();
-            idle.Enqueue(batch);
+            _inbox.Return(batch);
         }
 
         try
         {
-            // Drain until the channel is completed so in-flight items are flushed on graceful shutdown.
-            while (true)
+            // Until the inbox is completed and empty, so that a graceful shutdown stores everything.
+            while (inFlight.Count > 0 || !_inbox.IsFinished)
             {
-                while (idle.Count == 0 || (inFlight.TryPeek(out var oldest) && oldest.Inserted.IsCompleted))
+                while (inFlight.TryPeek(out var oldest) && oldest.Inserted.IsCompleted)
                     await ReleaseOldestAsync().ConfigureAwait(false);
 
-                var next = idle.Peek();
-                Fill(next, _tradeChannel.Reader);
-
-                if (next.Items.Count == 0)
+                if (inFlight.Count < MaxBatchesInFlight &&
+                    _inbox.TryTake(onlyFull: inFlight.Count >= MaxPartialBatchesInFlight) is { } next)
                 {
-                    // The oldest batch is released as soon as it is stored, even if no trade follows.
-                    moreTrades ??= _tradeChannel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
-                    if (inFlight.Count > 0)
-                        await Task.WhenAny(moreTrades, inFlight.Peek().Inserted).ConfigureAwait(false);
-                    if (inFlight.Count > 0 && !moreTrades.IsCompleted) continue;
-
-                    if (!await moreTrades.ConfigureAwait(false)) break;
-                    moreTrades = null;
+                    inFlight.Enqueue((next, _confirmation?.Session ?? 0, PersistBatchAsync(dataSource, next, stoppingToken)));
                     continue;
                 }
 
-                if (next.Items.Count < BatchSize && inFlight.Count >= MaxPartialBatchesInFlight)
-                {
-                    await ReleaseOldestAsync().ConfigureAwait(false);
-                    continue;
-                }
-
-                idle.Dequeue();
-                inFlight.Enqueue((next, _confirmation?.Session ?? 0, PersistBatchAsync(dataSource, next, stoppingToken)));
+                // The oldest batch is released as soon as it is stored, even if no trade follows.
+                changed ??= _inbox.WaitAsync().AsTask();
+                if (inFlight.TryPeek(out var first))
+                    await Task.WhenAny(changed, first.Inserted).ConfigureAwait(false);
+                else if (!_inbox.IsFinished)
+                    await changed.ConfigureAwait(false);
+                if (changed.IsCompleted) changed = null;
             }
-
-            while (inFlight.Count > 0) await ReleaseOldestAsync().ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             _logger.LogWarning(
                 "Shutdown 10s flush grace elapsed for {Count:N0} trades; Kafka will replay uncommitted offsets.",
-                inFlight.Sum(static b => b.Batch.Items.Count));
+                inFlight.Sum(static b => b.Batch.Rows));
         }
         catch (Exception)
         {
@@ -719,22 +603,12 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    private static void Fill(TradeBatch batch, ChannelReader<TradeWorkItem> reader)
-    {
-        while (batch.Items.Count < BatchSize && reader.TryRead(out var item))
-        {
-            batch.Items.Add(item);
-            batch.Offsets[item.Partition] = item.Offset;
-            batch.HasRecords |= item.Record is not null;
-        }
-    }
-
     /// <summary>Stores a batch and returns how many of its trades were new.</summary>
     private async Task<int> PersistBatchAsync(
         NpgsqlDataSource dataSource, TradeBatch batch, CancellationToken stoppingToken)
     {
         // Poison-pill-only batch: nothing to persist, its offsets are released in order.
-        if (!batch.HasRecords) return 0;
+        if (batch.Rows == 0) return 0;
 
         // If the host stops before or during a batch, grant the database a clean
         // 10-second grace period instead of aborting the COPY immediately.
@@ -753,12 +627,9 @@ public sealed class Worker : BackgroundService
     {
         // Redis hears of a batch ONLY after PostgreSQL committed it, so everyone can read its trades.
         // A batch that is a pure repeat (the engine replays after a crash) holds old prices.
-        _latestPrices.Clear();
         if (insertedCount > 0)
-            CollectLatestPrices(batch.Items, _latestPrices);
-
-        foreach (var (symbol, price) in _latestPrices)
-            _redisChannel.Writer.TryWrite((symbol, price));
+            foreach (var (symbol, price) in batch.Prices)
+                _redisChannel.Writer.TryWrite((symbol, price));
 
         // Offsets are only released once the trades are on the database's disk: a crash before
         // that replays the batch, and the unique index makes that replay harmless.
@@ -772,9 +643,12 @@ public sealed class Worker : BackgroundService
             MarkOffsetCommitted(partition, offset);
     }
 
-    /// <summary>Test seam: feed a work item through the real batch pipeline without reflection.</summary>
-    internal ValueTask EnqueueWorkItemForTest(TradeWorkItem item)
-        => _tradeChannel.Writer.WriteAsync(item);
+    /// <summary>Test seam: feeds a message through the real batch pipeline without a consumer.</summary>
+    internal async ValueTask AddMessageForTest(TradeMessage[] trades, int partition, long offset)
+    {
+        while (!_inbox.TryAdd(trades, partition, offset, default(ActivityContext)))
+            await _inbox.WaitForRoomAsync(CancellationToken.None).ConfigureAwait(false);
+    }
 
     private void MarkOffsetCommitted(int partition, long offset)
         => _committedOffsets.AddOrUpdate(
@@ -793,10 +667,9 @@ public sealed class Worker : BackgroundService
             try
             {
                 // No listeners => StartActivity returns null.
-                var links = CollectTraceLinks(batch.Items);
-                using var batchActivity = links is not null
+                using var batchActivity = batch.TraceLinks.Count > 0
                     ? ActivitySource.StartActivity(
-                        "TradeProcessor.PersistBatch", ActivityKind.Consumer, default(ActivityContext), links: links)
+                        "TradeProcessor.PersistBatch", ActivityKind.Consumer, default(ActivityContext), links: batch.TraceLinks)
                     : null;
 
                 var sw = Stopwatch.StartNew();
@@ -910,33 +783,6 @@ public sealed class Worker : BackgroundService
             await stream.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             throw;
         }
-    }
-
-    // The loops over a batch are kept out of the async methods above on purpose. When a loop inside
-    // a large async method became hot, the JIT compiled all of it on the spot, which held up the
-    // first big batch for seven seconds. These small methods are compiled in the background.
-
-    /// <summary>Links sampled producer traces to the batch span; bounded, since a batch can hold thousands.</summary>
-    private static List<ActivityLink>? CollectTraceLinks(List<TradeWorkItem> batch)
-    {
-        const int maxLinks = 16;
-        List<ActivityLink>? links = null;
-        foreach (ref readonly var item in CollectionsMarshal.AsSpan(batch))
-        {
-            if (item.TraceContext == default) continue;
-
-            (links ??= [with(maxLinks)]).Add(new ActivityLink(item.TraceContext));
-            if (links.Count == maxLinks) break;
-        }
-
-        return links;
-    }
-
-    private static void CollectLatestPrices(List<TradeWorkItem> batch, Dictionary<string, long> latestPrices)
-    {
-        foreach (ref readonly var item in CollectionsMarshal.AsSpan(batch))
-            if (item.Record is { } record)
-                latestPrices[record.Symbol] = record.Price;
     }
 
     private async Task RedisPublisherLoopAsync()

@@ -1,6 +1,6 @@
 using System.Threading.Tasks.Sources;
 
-namespace Emporion.MatchingEngine.Services;
+namespace Emporion.ServiceDefaults;
 
 /// <summary>
 ///     Wakes one waiting task without allocating. A signal that nobody waits for is kept for the next
@@ -14,7 +14,7 @@ internal sealed class AsyncSignal : IValueTaskSource
 
     private int _state;
 
-    // Continuations run on the thread pool, never on the signalling (matching) thread.
+    // Continuations run on the thread pool, never on the signalling thread.
     private ManualResetValueTaskSourceCore<bool> _source = new() { RunContinuationsAsynchronously = true };
 
     /// <summary>Only one task may wait at a time.</summary>

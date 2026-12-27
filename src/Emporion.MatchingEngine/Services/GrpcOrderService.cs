@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Emporion.MatchingEngine.Models;
 using Emporion.Protos;
+using Emporion.ServiceDefaults;
 using Microsoft.AspNetCore.Http;
 using Grpc.Core;
 
