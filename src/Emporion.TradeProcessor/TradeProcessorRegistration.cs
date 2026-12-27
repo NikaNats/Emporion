@@ -63,7 +63,13 @@ internal static class TradeProcessorRegistration
 
         // AddNpgsqlDbContext only registers the DbContext. The binary COPY hot path needs the
         // underlying data source, so register it explicitly against the same connection string.
-        builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(tradeDbConnectionString));
+        // The Worker leaves nothing behind in a session that DISCARD ALL would have to clear before each
+        // batch. Without it a connection also keeps its block of row IDs.
+        var workerConnectionString = new NpgsqlConnectionStringBuilder(tradeDbConnectionString)
+        {
+            NoResetOnClose = true
+        }.ConnectionString;
+        builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(workerConnectionString));
 
         builder.AddRedisClient("redis", settings => settings.DisableTracing = !tracing);
         builder.Services.AddHostedService<Worker>();

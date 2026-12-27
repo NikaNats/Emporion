@@ -13,6 +13,9 @@
 		<!-- An idle worker thread sleeps at once. Spinning first, the default, cost up to a quarter of a
 		     service's processor time and made nothing faster, see BENCHMARKS.md. -->
 		<RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
+		<!-- Optimizing starts with the first calls. By default it waits until no new code has run for 100 ms,
+		     which held up the first seconds of a start under load, see BENCHMARKS.md. -->
+		<RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountingDelayMs" Value="0" />
 	</ItemGroup>
 
 	<ItemGroup>
