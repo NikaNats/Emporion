@@ -149,15 +149,40 @@ public sealed class KafkaOrderLogTests : IDisposable
     public void PendingAcks_ShouldNotConfuseReusedSlots()
     {
         var pending = new PendingAcks();
-        pending.TryAdd(1, _receiver, 3, out var first).Should().BeTrue();
+        var sender = pending.CreateSender();
+        sender.TryAdd(1, _receiver, out var first).Should().BeTrue();
         pending.TryTake(first, out var orderId, out _).Should().BeTrue();
         orderId.Should().Be(1);
 
-        pending.TryAdd(2, _receiver, 3, out var second).Should().BeTrue();
+        sender.TryAdd(2, _receiver, out var second).Should().BeTrue();
 
         second.Should().NotBe(first);
         pending.TryTake(first, out _, out _).Should().BeFalse();
         pending.TryTake(0, out _, out _).Should().BeFalse();
         pending.Snapshot().Should().Equal(second);
+    }
+
+    [Fact]
+    public void PendingAcks_ShouldGetBackSlotsThatASenderDidNotUse()
+    {
+        var pending = new PendingAcks();
+        for (var round = 0; round < 3; round++)
+        {
+            List<long> added = [];
+            var paused = pending.CreateSender();
+            for (var id = 0; id < 4; id++) // the third reservation is only partly used
+            {
+                paused.TryAdd(id, _receiver, out var correlationId).Should().BeTrue();
+                added.Add(correlationId);
+            }
+
+            paused.Release();
+            var other = pending.CreateSender();
+            while (other.TryAdd(added.Count, _receiver, out var correlationId)) added.Add(correlationId);
+
+            added.ToHashSet().Should().HaveCount(PendingAcks.Capacity);
+            pending.Snapshot().ToHashSet().SetEquals(added).Should().BeTrue();
+            foreach (var correlationId in added) Assert.True(pending.TryTake(correlationId, out _, out _));
+        }
     }
 }

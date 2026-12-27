@@ -168,7 +168,7 @@ internal sealed class SystemBenchmark : IDisposable
         var sent = CountOrders(before, after) / seconds;
         var trades = await QueryAsync($"SELECT count(*)::float8 {window}").ConfigureAwait(false) / seconds;
         Console.WriteLine($"{sent,9:N0} messages/s: {string.Join(", ", latencies)}, {trades:N0} trades/s; {usage}");
-        maker.Dispose();
+        foreach (var service in services) service.Dispose(); // while they still have their database
         await CleanUpAsync().ConfigureAwait(false);
     }
 

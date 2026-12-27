@@ -1,5 +1,4 @@
 using System.Security.Claims;
-using System.Threading.Channels;
 using Emporion.MatchingEngine.Models;
 using Emporion.Protos;
 using Microsoft.AspNetCore.Http;
@@ -21,7 +20,7 @@ public sealed class GrpcOrderService(
     /// <summary>Everything one call shares between its reader, its writer and the matching thread.</summary>
     private sealed class OrderStream : IOrderAckReceiver, IDisposable
     {
-        /// <summary>Acks sent per release; releasing costs a lock, so it is not done for each of them.</summary>
+        /// <summary>Acks sent per release; releasing may wake the reader, so it is not done for each of them.</summary>
         private const int ReleaseBatch = 64;
 
         private const int MaxAcksPerMessage = 256;
@@ -29,42 +28,68 @@ public sealed class GrpcOrderService(
         private static readonly WriteOptions MoreFollows = new(WriteFlags.BufferHint);
         private static readonly WriteOptions FlushNow = new();
 
-        private readonly Channel<OrderAck> _acks = Channel.CreateBounded<OrderAck>(
-            new BoundedChannelOptions(MaxInFlightPerStream) { SingleWriter = false, SingleReader = true });
-
-        // A permit is held from the moment an order is read until its ack is on the wire, so the
-        // ack channel can never overflow (no lost acks) and a client that stops reading throttles
-        // only itself. The matching thread only ever does a non-blocking TryWrite.
-        private readonly SemaphoreSlim _inFlight = new(MaxInFlightPerStream, MaxInFlightPerStream);
+        // A permit is held from the moment an order is read until its ack is on the wire, so the queue
+        // is bounded without losing acks, and a client that stops reading throttles only itself.
+        private readonly AckQueue _acks = new();
+        private readonly AsyncSignal _permitsReturned = new();
         private readonly CancellationTokenSource _cancellation;
+        private readonly CancellationTokenRegistration _wakeOnCancel;
 
-        // Open input plus every order without an ack; the channel completes at zero.
-        private long _pending = 1;
+        private int _permits = MaxInFlightPerStream; // used by the reader only
+        private int _returnedPermits;
+        private long _expectedAcks; // used by the reader only
 
         public OrderStream(CancellationToken callToken)
         {
             _cancellation = CancellationTokenSource.CreateLinkedTokenSource(callToken);
             Token = _cancellation.Token;
+            _wakeOnCancel = Token.UnsafeRegister(static state =>
+            {
+                var stream = (OrderStream)state!;
+                stream._acks.Wake();
+                stream._permitsReturned.Set();
+            }, this);
         }
 
         public CancellationToken Token { get; }
 
-        public Task ReserveAsync() => _inFlight.WaitAsync(Token);
-
-        public void Expect() => Interlocked.Increment(ref _pending);
-
-        public void Reply(in OrderAck ack) => _acks.Writer.TryWrite(ack);
-
-        public void OnAck(in OrderAck ack)
+        /// <summary>Takes the permit for one order. False means that <see cref="WaitForPermitsAsync" /> comes first.</summary>
+        public bool TryReserve()
         {
-            Reply(in ack);
-            Settle();
+            if (_permits == 0) _permits = Interlocked.Exchange(ref _returnedPermits, 0);
+            if (_permits == 0) return false;
+
+            _permits--;
+            return true;
         }
 
-        public void Settle()
+        public async ValueTask WaitForPermitsAsync()
         {
-            if (Interlocked.Decrement(ref _pending) == 0) _acks.Writer.TryComplete();
+            await _permitsReturned.WaitAsync().ConfigureAwait(false);
+            Token.ThrowIfCancellationRequested();
         }
+
+        private void ReturnPermits(int count)
+        {
+            Interlocked.Add(ref _returnedPermits, count);
+            _permitsReturned.Set();
+        }
+
+        /// <summary>An ack will follow through <see cref="OnAck" />.</summary>
+        public void Expect() => _expectedAcks++;
+
+        public void DoNotExpect() => _expectedAcks--;
+
+        public void Reply(in OrderAck ack)
+        {
+            Expect();
+            OnAck(in ack);
+        }
+
+        public void OnAck(in OrderAck ack) => _acks.Add(in ack);
+
+        /// <summary>No more orders follow. The writer ends after the last ack that is still expected.</summary>
+        public void Complete() => _acks.Complete(_expectedAcks);
 
         private static void Fill(OrderExecutionAck message, in OrderAck ack)
         {
@@ -84,23 +109,23 @@ public sealed class GrpcOrderService(
             // Reuse is safe: gRPC serializes the message before WriteAsync completes.
             var message = new OrderExecutionAckBatch();
             var pool = new List<OrderExecutionAck>();
-            var reader = _acks.Reader;
             try
             {
-                while (await reader.WaitToReadAsync(Token).ConfigureAwait(false))
-                {
-                    message.Acks.Clear();
-                    while (message.Acks.Count < MaxAcksPerMessage && reader.TryRead(out var ack))
+                while (await _acks.TakeAsync(Token).ConfigureAwait(false) is { Count: > 0 } acks)
+                    for (var next = 0; next < acks.Count;)
                     {
-                        if (message.Acks.Count == pool.Count) pool.Add(new OrderExecutionAck());
-                        var item = pool[message.Acks.Count];
-                        Fill(item, in ack);
-                        message.Acks.Add(item);
-                    }
+                        message.Acks.Clear();
+                        for (; next < acks.Count && message.Acks.Count < MaxAcksPerMessage; next++)
+                        {
+                            if (message.Acks.Count == pool.Count) pool.Add(new OrderExecutionAck());
+                            var item = pool[message.Acks.Count];
+                            Fill(item, in acks.Array![next]);
+                            message.Acks.Add(item);
+                        }
 
-                    await response.WriteAsync(message, Token).ConfigureAwait(false);
-                    _inFlight.Release(message.Acks.Count);
-                }
+                        await response.WriteAsync(message, Token).ConfigureAwait(false);
+                        ReturnPermits(message.Acks.Count);
+                    }
             }
             catch
             {
@@ -119,24 +144,23 @@ public sealed class GrpcOrderService(
         {
             // Reuse is safe: gRPC serializes the message before WriteAsync completes.
             var message = new OrderExecutionAck();
-            var reader = _acks.Reader;
             var sent = 0;
             try
             {
-                while (await reader.WaitToReadAsync(Token).ConfigureAwait(false))
-                while (reader.TryRead(out var ack))
-                {
-                    Fill(message, in ack);
+                while (await _acks.TakeAsync(Token).ConfigureAwait(false) is { Count: > 0 } acks)
+                    for (var i = 0; i < acks.Count; i++)
+                    {
+                        Fill(message, in acks.Array![i]);
 
-                    // One flush per burst instead of one per ack.
-                    var moreFollows = reader.TryPeek(out _);
-                    response.WriteOptions = moreFollows ? MoreFollows : FlushNow;
-                    await response.WriteAsync(message, Token).ConfigureAwait(false);
+                        // One flush per burst instead of one per ack.
+                        var moreFollows = i + 1 < acks.Count || !_acks.IsEmpty;
+                        response.WriteOptions = moreFollows ? MoreFollows : FlushNow;
+                        await response.WriteAsync(message, Token).ConfigureAwait(false);
 
-                    if (++sent < ReleaseBatch && moreFollows) continue;
-                    _inFlight.Release(sent);
-                    sent = 0;
-                }
+                        if (++sent < ReleaseBatch && moreFollows) continue;
+                        ReturnPermits(sent);
+                        sent = 0;
+                    }
             }
             catch
             {
@@ -147,8 +171,8 @@ public sealed class GrpcOrderService(
 
         public void Dispose()
         {
+            _wakeOnCancel.Dispose();
             _cancellation.Dispose();
-            _inFlight.Dispose();
         }
     }
 
@@ -211,9 +235,11 @@ public sealed class GrpcOrderService(
                             StatusCode.ResourceExhausted, "Order rate limit exceeded."));
                 }
 
-                var slot = stream.ReserveAsync();
-                if (!slot.IsCompleted) orders.Flush();
-                await slot.ConfigureAwait(false);
+                while (!stream.TryReserve())
+                {
+                    orders.Flush();
+                    await stream.WaitForPermitsAsync().ConfigureAwait(false);
+                }
 
                 // Checked before the order is written, so garbage never reaches the log.
                 if (Validate(request) is { } error)
@@ -229,7 +255,7 @@ public sealed class GrpcOrderService(
                 }
                 catch
                 {
-                    stream.Settle();
+                    stream.DoNotExpect();
                     throw;
                 }
             }
@@ -256,7 +282,7 @@ public sealed class GrpcOrderService(
         finally
         {
             orders.Flush();
-            stream.Settle(); // input is closed; the writer ends after the last pending ack
+            stream.Complete();
 
             try
             {

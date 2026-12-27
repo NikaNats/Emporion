@@ -464,6 +464,60 @@ public class InfrastructureChaosTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task DiskConfirmation_ShouldStoreTradesAgainBeforeReleasingThemWhenTheDatabaseMayHaveCrashed()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var services = CreateStorageServices();
+        var dataSource = services.GetRequiredService<NpgsqlDataSource>();
+        var events = new ConcurrentQueue<string>();
+        var confirmation = new DiskConfirmation(
+            dataSource,
+            (rows, _) =>
+            {
+                events.Enqueue($"stored {rows.Rows} again");
+                return Task.FromResult(rows.Rows);
+            },
+            (partition, offset) => events.Enqueue($"released {partition}:{offset}"),
+            NullLogger.Instance);
+
+        async Task StoreAsync(int partition, long offset, int session)
+        {
+            var batch = new Emporion.TradeProcessor.TradeBatch(2) { Offsets = { [partition] = offset } };
+            batch.Items.Add(new TradeWorkItem(Trade(offset), partition, offset));
+            batch.Items.Add(new TradeWorkItem(Trade(offset + 1), partition, offset));
+            batch.Encode();
+            await confirmation.AddAsync(batch, session);
+        }
+
+        var run = confirmation.RunAsync();
+        await WaitUntilAsync(() => Task.FromResult(confirmation.Session == 1), TimeSpan.FromSeconds(30), cancellationToken);
+        await StoreAsync(0, 5, session: 1);
+        await WaitUntilAsync(() => Task.FromResult(events.Count == 1), TimeSpan.FromSeconds(30), cancellationToken);
+
+        // A crash of the server ends every session.
+        await using (var crash = dataSource.CreateCommand(
+                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"))
+        {
+            await crash.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await StoreAsync(1, 8, session: 1);
+        await WaitUntilAsync(() => Task.FromResult(events.Count == 3), TimeSpan.FromSeconds(30), cancellationToken);
+
+        // Stored before the new session began, but added after it.
+        await StoreAsync(0, 9, session: 1);
+        await WaitUntilAsync(() => Task.FromResult(events.Count == 5), TimeSpan.FromSeconds(30), cancellationToken);
+
+        await StoreAsync(0, 11, session: confirmation.Session);
+        confirmation.Complete();
+        await run.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+
+        Assert.Equal(
+            ["released 0:5", "stored 2 again", "released 1:8", "stored 2 again", "released 0:9", "released 0:11"], events);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => StoreAsync(0, 12, session: 2));
+    }
+
     private static TradeBatchRow Trade(long id) =>
         new(id, id * 2, id * 2 + 1, 10050, 10, "EURUSD", DateTime.UtcNow.Ticks, LogId: 9);
 

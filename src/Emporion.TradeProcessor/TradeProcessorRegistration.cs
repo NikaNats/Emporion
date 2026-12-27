@@ -69,7 +69,8 @@ internal static class TradeProcessorRegistration
         {
             NoResetOnClose = true
         }.ConnectionString;
-        builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(workerConnectionString));
+        var waitForDisk = Worker.WaitsForDisk(builder.Configuration);
+        builder.Services.AddSingleton(_ => CreateWorkerDataSource(workerConnectionString, waitForDisk));
 
         builder.AddRedisClient("redis", settings => settings.DisableTracing = !tracing);
         builder.Services.AddHostedService<Worker>();
@@ -82,5 +83,25 @@ internal static class TradeProcessorRegistration
         builder.Services.AddSingleton<IHealthCheckPublisher, LoggingHealthCheckPublisher>();
 
         return builder;
+    }
+
+    private static NpgsqlDataSource CreateWorkerDataSource(string connectionString, bool waitForDisk)
+    {
+        var dataSource = new NpgsqlDataSourceBuilder(connectionString);
+        // A commit then returns before it is on disk. DiskConfirmation makes up for that.
+        const string doNotWait = "SET synchronous_commit = off";
+        if (!waitForDisk)
+            dataSource.UsePhysicalConnectionInitializer(
+                static connection =>
+                {
+                    using var command = new NpgsqlCommand(doNotWait, connection);
+                    command.ExecuteNonQuery();
+                },
+                static async connection =>
+                {
+                    await using var command = new NpgsqlCommand(doNotWait, connection);
+                    await command.ExecuteNonQueryAsync().ConfigureAwait(false);
+                });
+        return dataSource.Build();
     }
 }

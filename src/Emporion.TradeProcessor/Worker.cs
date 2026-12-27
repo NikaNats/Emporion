@@ -115,7 +115,7 @@ public sealed class Worker : BackgroundService
     /// <summary>Measured: four store more trades per second than three, a fifth adds nothing.</summary>
     private const int MaxBatchesInFlight = 4;
 
-    /// <summary>With two, a new trade rarely waits until the commit of the trades before it is on disk.</summary>
+    /// <summary>With two, a new trade rarely waits for the commit of the trades before it.</summary>
     private const int MaxPartialBatchesInFlight = 2;
 
     /// <summary>Enough to fill the next batches; the Kafka client buffers far more on its own.</summary>
@@ -161,6 +161,9 @@ public sealed class Worker : BackgroundService
     private readonly Dictionary<string, long> _latestPrices = [with(StringComparer.Ordinal)];
 
     private readonly TimeIndex _timeIndex;
+
+    // Null if every commit waits for the disk itself.
+    private readonly DiskConfirmation? _confirmation;
     private long _storedSinceSummary;
 
     // The last stored batch held trades that were already stored, as after a crash.
@@ -181,6 +184,15 @@ public sealed class Worker : BackgroundService
         _redis = redis ?? throw new ArgumentNullException(nameof(redis));
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _timeIndex = config.GetValue("TradeProcessor:TimeIndex", TimeIndex.Brin);
+        if (!WaitsForDisk(config))
+        {
+            var dataSource = serviceProvider.GetRequiredService<NpgsqlDataSource>();
+            _confirmation = new DiskConfirmation(
+                dataSource,
+                async (rows, ct) => (await MergeAsync(dataSource, rows, ct).ConfigureAwait(false)).Inserted,
+                MarkOffsetCommitted,
+                logger);
+        }
 
         _tradeChannel = Channel.CreateBounded<TradeWorkItem>(new BoundedChannelOptions(QueueCapacity)
         {
@@ -199,6 +211,12 @@ public sealed class Worker : BackgroundService
         });
     }
 
+    /// <summary>
+    ///     Setting <c>TradeProcessor:WaitForDisk</c>: whether every batch waits until the database has it on
+    ///     disk, instead of confirming many batches together. See <see cref="DiskConfirmation" />.
+    /// </summary>
+    internal static bool WaitsForDisk(IConfiguration config) => config.GetValue("TradeProcessor:WaitForDisk", false);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _logger.LogTradeProcessorStarting();
@@ -216,12 +234,15 @@ public sealed class Worker : BackgroundService
         var consumeToken = faultCts.Token;
 
         var consumeTask = Task.Run(() => ConsumeKafkaLoopAsync(consumeToken), CancellationToken.None);
+        var confirmTask = _confirmation is null ? null : Task.Run(() => _confirmation.RunAsync(), CancellationToken.None);
         var dbTask = Task.Run(() => DbBatchWriterLoopAsync(stoppingToken, faultCts), CancellationToken.None);
         var redisTask = Task.Run(() => RedisPublisherLoopAsync(), CancellationToken.None);
         var indexTask = _timeIndex == TimeIndex.Brin ? SummarizeTimeIndexLoopAsync(consumeToken) : Task.CompletedTask;
 
         // Wait for either a fault in any worker OR host shutdown.
-        var first = await Task.WhenAny(consumeTask, dbTask, redisTask).ConfigureAwait(false);
+        List<Task> loops = [consumeTask, dbTask, redisTask];
+        if (confirmTask is not null) loops.Add(confirmTask);
+        var first = await Task.WhenAny(loops).ConfigureAwait(false);
 
         // Stop the consumer and signal the sibling loops to wind down.
         await faultCts.CancelAsync().ConfigureAwait(false);
@@ -233,9 +254,15 @@ public sealed class Worker : BackgroundService
         await consumeTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _tradeChannel.Writer.TryComplete();
 
-        // 2. Let the DB writer flush every in-flight batch BEFORE committing offsets, and the
-        //    Redis pump publish what was committed.
+        // 2. Let the DB writer flush every in-flight batch and the database confirm all of them BEFORE
+        //    committing offsets, and the Redis pump publish what was committed.
         await dbTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (confirmTask is not null)
+        {
+            _confirmation!.Complete();
+            await confirmTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
         _redisChannel.Writer.TryComplete();
         await redisTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
@@ -266,7 +293,7 @@ public sealed class Worker : BackgroundService
         // 4. Surface the fault that stopped the pipeline so the host restarts the service.
         if (first.IsFaulted)
             await first.ConfigureAwait(false);
-        await Task.WhenAll(consumeTask, dbTask, redisTask).ConfigureAwait(false);
+        await Task.WhenAll(loops).ConfigureAwait(false);
     }
 
     private async Task EnsureSchemaAsync(CancellationToken stoppingToken)
@@ -621,7 +648,7 @@ public sealed class Worker : BackgroundService
         CancellationTokenSource faultCts)
     {
         var dataSource = _serviceProvider.GetRequiredService<NpgsqlDataSource>();
-        var inFlight = new Queue<(TradeBatch Batch, Task<int> Inserted)>(MaxBatchesInFlight);
+        var inFlight = new Queue<(TradeBatch Batch, int Session, Task<int> Inserted)>(MaxBatchesInFlight);
         // First in, first out: a partly filled batch stays in front until it is stored.
         Queue<TradeBatch> idle = [with(MaxBatchesInFlight)];
         for (var i = 0; i < MaxBatchesInFlight; i++) idle.Enqueue(new TradeBatch(BatchSize));
@@ -629,8 +656,8 @@ public sealed class Worker : BackgroundService
 
         async Task ReleaseOldestAsync()
         {
-            var (batch, inserted) = inFlight.Peek();
-            Release(batch, await inserted.ConfigureAwait(false));
+            var (batch, session, inserted) = inFlight.Peek();
+            await ReleaseAsync(batch, session, await inserted.ConfigureAwait(false)).ConfigureAwait(false);
             inFlight.Dequeue();
             batch.Clear();
             idle.Enqueue(batch);
@@ -667,7 +694,7 @@ public sealed class Worker : BackgroundService
                 }
 
                 idle.Dequeue();
-                inFlight.Enqueue((next, PersistBatchAsync(dataSource, next, stoppingToken)));
+                inFlight.Enqueue((next, _confirmation?.Session ?? 0, PersistBatchAsync(dataSource, next, stoppingToken)));
             }
 
             while (inFlight.Count > 0) await ReleaseOldestAsync().ConfigureAwait(false);
@@ -687,7 +714,7 @@ public sealed class Worker : BackgroundService
         {
             // Only after a failure is anything left here. Later batches may have been stored, but their
             // offsets stay unreleased: Kafka repeats them and the unique index drops the repeats.
-            foreach (var (_, inserted) in inFlight)
+            foreach (var (_, _, inserted) in inFlight)
                 await ((Task)inserted).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
@@ -720,10 +747,11 @@ public sealed class Worker : BackgroundService
         return await PersistBatchWithRetryAsync(dataSource, batch, flushCts.Token).ConfigureAwait(false);
     }
 
-    /// <summary>Publishes the prices of a stored batch and lets Kafka's offsets move past it.</summary>
-    private void Release(TradeBatch batch, int insertedCount)
+    /// <summary>Publishes the prices of a stored batch and lets Kafka's offsets move past it, at once or later.</summary>
+    /// <param name="session">What <see cref="DiskConfirmation.Session" /> was before the batch was stored.</param>
+    private async ValueTask ReleaseAsync(TradeBatch batch, int session, int insertedCount)
     {
-        // Redis hears of a batch ONLY after PostgreSQL durably committed it.
+        // Redis hears of a batch ONLY after PostgreSQL committed it, so everyone can read its trades.
         // A batch that is a pure repeat (the engine replays after a crash) holds old prices.
         _latestPrices.Clear();
         if (insertedCount > 0)
@@ -732,8 +760,14 @@ public sealed class Worker : BackgroundService
         foreach (var (symbol, price) in _latestPrices)
             _redisChannel.Writer.TryWrite((symbol, price));
 
-        // Offsets are only released after the transaction committed: a crash before
-        // this point replays the batch, and the unique index makes that replay harmless.
+        // Offsets are only released once the trades are on the database's disk: a crash before
+        // that replays the batch, and the unique index makes that replay harmless.
+        if (_confirmation is not null)
+        {
+            await _confirmation.AddAsync(batch, session).ConfigureAwait(false);
+            return;
+        }
+
         foreach (var (partition, offset) in batch.Offsets)
             MarkOffsetCommitted(partition, offset);
     }
@@ -778,7 +812,7 @@ public sealed class Worker : BackgroundService
                 if (recordCount < 0)
                 {
                     (recordCount, insertedCount) =
-                        await MergeAsync(dataSource, batch, ct).ConfigureAwait(false);
+                        await MergeAsync(dataSource, batch.CopyData, ct).ConfigureAwait(false);
                     _replaying = insertedCount < recordCount;
                 }
 
@@ -828,9 +862,9 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    /// <summary>Stores the trades of a batch that are not stored yet, through a staging table.</summary>
+    /// <summary>Stores those trades that are not stored yet, through a staging table.</summary>
     private static async Task<(int Records, int Inserted)> MergeAsync(
-        NpgsqlDataSource dataSource, TradeBatch batch, CancellationToken ct)
+        NpgsqlDataSource dataSource, TradeCopyBuffer rows, CancellationToken ct)
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
@@ -843,7 +877,7 @@ public sealed class Worker : BackgroundService
             await createTemp.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        await CopyAsync(conn, "_TradesStaging", batch.CopyData, ct).ConfigureAwait(false);
+        await CopyAsync(conn, "_TradesStaging", rows, ct).ConfigureAwait(false);
 
         int insertedCount;
         await using (var mergeCmd = new NpgsqlCommand($"""
@@ -856,7 +890,7 @@ public sealed class Worker : BackgroundService
         }
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
-        return (batch.CopyData.Rows, insertedCount);
+        return (rows.Rows, insertedCount);
     }
 
     private static async Task CopyAsync(

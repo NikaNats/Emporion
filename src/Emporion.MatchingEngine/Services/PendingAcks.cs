@@ -30,22 +30,67 @@ internal sealed class PendingAcks
         for (var i = 0; i < _parts.Length; i++) _parts[i] = new Part(i << PartIndexBits);
     }
 
-    /// <summary>Assigns a part to a sender of orders, evenly.</summary>
-    public int ChoosePart() => (int)(Interlocked.Increment(ref _nextPart) % PartCount);
+    /// <summary>Every sender of orders uses one of its own.</summary>
+    public Sender CreateSender() => new(this, (int)(Interlocked.Increment(ref _nextPart) % PartCount));
 
-    /// <summary>Returns false while <see cref="Capacity" /> orders are waiting.</summary>
-    /// <param name="orderId">Client's ID, returned by <see cref="TryTake" />.</param>
-    /// <param name="receiver">Returned by <see cref="TryTake" />.</param>
-    /// <param name="preferredPart">From <see cref="ChoosePart" />; others are used once it is full.</param>
-    /// <param name="correlationId">Identifies the entry.</param>
-    public bool TryAdd(long orderId, IOrderAckReceiver receiver, int preferredPart, out long correlationId)
+    /// <summary>
+    ///     Registers orders of one sender. It reserves several slots at once, more of them the longer a
+    ///     burst lasts, so that most orders need no lock. Not thread-safe.
+    /// </summary>
+    internal sealed class Sender(PendingAcks pending, int preferredPart)
     {
-        for (var i = 0; i < PartCount; i++)
-            if (_parts[(preferredPart + i) % PartCount].TryAdd(orderId, receiver, out correlationId))
-                return true;
+        private const int MaxReserved = 64;
 
-        correlationId = 0;
-        return false;
+        private readonly int[] _indices = new int[MaxReserved];
+        private Part _part = pending._parts[preferredPart];
+        private long _next;
+        private int _reserved;
+        private int _reserveNext = 1;
+
+        /// <summary>Returns false while <see cref="Capacity" /> orders are waiting.</summary>
+        /// <param name="orderId">Client's ID, returned by <see cref="TryTake" />.</param>
+        /// <param name="receiver">Returned by <see cref="TryTake" />.</param>
+        /// <param name="correlationId">Identifies the entry.</param>
+        public bool TryAdd(long orderId, IOrderAckReceiver receiver, out long correlationId)
+        {
+            if (_reserved == 0 && !TryReserve())
+            {
+                correlationId = 0;
+                return false;
+            }
+
+            var index = _indices[--_reserved];
+            do correlationId = (++_next << IndexBits) | (uint)index;
+            while (correlationId == 0);
+
+            _part.Set(index, correlationId, orderId, receiver);
+            return true;
+        }
+
+        private bool TryReserve()
+        {
+            for (var i = 0; i < PartCount; i++)
+            {
+                _part = pending._parts[(preferredPart + i) % PartCount];
+                _reserved = _part.Reserve(_indices.AsSpan(0, _reserveNext), out _next);
+                if (_reserved == 0) continue;
+
+                _reserveNext = Math.Min(_reserveNext * 2, MaxReserved);
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>Returns unused slots. To be called before a pause, because other senders may need them.</summary>
+        public void Release()
+        {
+            _reserveNext = 1;
+            if (_reserved == 0) return;
+
+            _part.Return(_indices.AsSpan(0, _reserved));
+            _reserved = 0;
+        }
     }
 
     /// <summary>Removes the entry. Only one caller succeeds, so an order cannot be acknowledged twice.</summary>
@@ -81,26 +126,41 @@ internal sealed class PendingAcks
             _next = BitConverter.ToInt64(random);
         }
 
-        public bool TryAdd(long orderId, IOrderAckReceiver receiver, out long correlationId)
+        /// <summary>Takes up to as many free slots as fit.</summary>
+        /// <param name="indices">Receives their indices.</param>
+        /// <param name="next">The numbers after this one belong to the caller, one per slot and one to spare.</param>
+        /// <returns>Number of slots.</returns>
+        public int Reserve(Span<int> indices, out long next)
         {
             lock (_lock)
             {
-                if (_freeCount == 0)
-                {
-                    correlationId = 0;
-                    return false;
-                }
+                var count = Math.Min(indices.Length, _freeCount);
+                _freeCount -= count;
+                for (var i = 0; i < count; i++) indices[i] = _firstIndex + _free[_freeCount + i];
 
-                var index = _free[--_freeCount];
-                do correlationId = (++_next << IndexBits) | (uint)(_firstIndex + index);
-                while (correlationId == 0);
-
-                ref var slot = ref _slots[index];
-                slot.CorrelationId = correlationId;
-                slot.OrderId = orderId;
-                slot.Receiver = receiver;
-                return true;
+                next = _next;
+                _next += count + 1;
+                return count;
             }
+        }
+
+        public void Return(ReadOnlySpan<int> indices)
+        {
+            lock (_lock)
+                foreach (var index in indices)
+                    _free[_freeCount++] = index - _firstIndex;
+        }
+
+        /// <summary>Fills a reserved slot. Nobody else writes to it, so this needs no lock.</summary>
+        public void Set(int index, long correlationId, long orderId, IOrderAckReceiver receiver)
+        {
+            ref var slot = ref _slots[index - _firstIndex];
+            slot.OrderId = orderId;
+            slot.Receiver = receiver;
+
+            // Last, because it makes the entry visible. The full fence keeps the caller's next read (whether
+            // the engine has stopped) behind it.
+            Interlocked.Exchange(ref slot.CorrelationId, correlationId);
         }
 
         public bool TryTake(long correlationId, out long orderId, out IOrderAckReceiver receiver)
@@ -109,7 +169,7 @@ internal sealed class PendingAcks
             ref var slot = ref _slots[index];
             lock (_lock)
             {
-                if (correlationId == 0 || slot.CorrelationId != correlationId)
+                if (correlationId == 0 || Volatile.Read(ref slot.CorrelationId) != correlationId)
                 {
                     orderId = 0;
                     receiver = null!;

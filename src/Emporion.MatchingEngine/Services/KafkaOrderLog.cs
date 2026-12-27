@@ -68,13 +68,13 @@ internal sealed class KafkaOrderLog : IOrderLog, IOrderAckRouter, IDisposable
 
     private sealed class Writer(KafkaOrderLog log, IOrderAckReceiver receiver, IOrderBatch batch) : IOrderWriter
     {
-        private readonly int _part = log._pending.ChoosePart();
+        private readonly PendingAcks.Sender _pending = log._pending.CreateSender();
         private IOrderBatch? _batch = batch;
 
         public ValueTask AppendAsync(SubmitOrderRequest order, CancellationToken token)
         {
             ArgumentNullException.ThrowIfNull(order);
-            if (!log._pending.TryAdd(order.Id, receiver, _part, out var correlationId)) return WaitAndAppendAsync(order, token);
+            if (!_pending.TryAdd(order.Id, receiver, out var correlationId)) return WaitAndAppendAsync(order, token);
 
             Append(order, correlationId);
             return ValueTask.CompletedTask;
@@ -85,7 +85,7 @@ internal sealed class KafkaOrderLog : IOrderLog, IOrderAckRouter, IDisposable
         {
             Flush(); // orders held back here would never get their outcome
             long correlationId;
-            while (!log._pending.TryAdd(order.Id, receiver, _part, out correlationId))
+            while (!_pending.TryAdd(order.Id, receiver, out correlationId))
                 await Task.Delay(1, token).ConfigureAwait(false);
 
             Append(order, correlationId);
@@ -100,13 +100,18 @@ internal sealed class KafkaOrderLog : IOrderLog, IOrderAckRouter, IDisposable
             if (log._stopped) log.Finish(correlationId, OrderAck.OutcomeUnknown, EngineStopped);
         }
 
-        public void Flush() => _batch?.Flush();
+        public void Flush()
+        {
+            _batch?.Flush();
+            _pending.Release();
+        }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _batch, null) is not { } batch) return;
 
             batch.Flush();
+            _pending.Release();
             log._idleBatches.Add(batch);
         }
     }
