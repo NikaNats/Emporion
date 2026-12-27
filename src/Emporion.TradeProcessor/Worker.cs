@@ -548,6 +548,7 @@ public sealed class Worker : BackgroundService
         CancellationTokenSource faultCts)
     {
         var dataSource = _serviceProvider.GetRequiredService<NpgsqlDataSource>();
+        await using var imports = new TradeImports(dataSource, MaxBatchesInFlight);
         var inFlight = new Queue<(TradeBatch Batch, int Session, Task<int> Inserted)>(MaxBatchesInFlight);
         Task? changed = null;
 
@@ -570,7 +571,7 @@ public sealed class Worker : BackgroundService
                 if (inFlight.Count < MaxBatchesInFlight &&
                     _inbox.TryTake(onlyFull: inFlight.Count >= MaxPartialBatchesInFlight) is { } next)
                 {
-                    inFlight.Enqueue((next, _confirmation?.Session ?? 0, PersistBatchAsync(dataSource, next, stoppingToken)));
+                    inFlight.Enqueue((next, _confirmation?.Session ?? 0, PersistBatchAsync(dataSource, imports, next, stoppingToken)));
                     continue;
                 }
 
@@ -605,7 +606,7 @@ public sealed class Worker : BackgroundService
 
     /// <summary>Stores a batch and returns how many of its trades were new.</summary>
     private async Task<int> PersistBatchAsync(
-        NpgsqlDataSource dataSource, TradeBatch batch, CancellationToken stoppingToken)
+        NpgsqlDataSource dataSource, TradeImports imports, TradeBatch batch, CancellationToken stoppingToken)
     {
         // Poison-pill-only batch: nothing to persist, its offsets are released in order.
         if (batch.Rows == 0) return 0;
@@ -618,7 +619,7 @@ public sealed class Worker : BackgroundService
             flushCts);
 
         batch.Encode();
-        return await PersistBatchWithRetryAsync(dataSource, batch, flushCts.Token).ConfigureAwait(false);
+        return await PersistBatchWithRetryAsync(dataSource, imports, batch, flushCts.Token).ConfigureAwait(false);
     }
 
     /// <summary>Publishes the prices of a stored batch and lets Kafka's offsets move past it, at once or later.</summary>
@@ -658,7 +659,7 @@ public sealed class Worker : BackgroundService
             offset);
 
     private async Task<int> PersistBatchWithRetryAsync(
-        NpgsqlDataSource dataSource, TradeBatch batch, CancellationToken ct)
+        NpgsqlDataSource dataSource, TradeImports imports, TradeBatch batch, CancellationToken ct)
     {
         var retryDelay = TimeSpan.FromSeconds(1);
         const int maxRetries = 5;
@@ -679,7 +680,7 @@ public sealed class Worker : BackgroundService
                 // which stays in use until a batch without repeats shows that the replay is over.
                 var recordCount = _replaying
                     ? -1
-                    : await TryCopyAsync(dataSource, batch, ct).ConfigureAwait(false);
+                    : await TryStoreAsync(imports, batch.CopyData, ct).ConfigureAwait(false);
                 var insertedCount = recordCount;
 
                 if (recordCount < 0)
@@ -715,19 +716,14 @@ public sealed class Worker : BackgroundService
             }
     }
 
-    /// <summary>
-    ///     Copies a batch straight into the table in one statement, which is also its transaction.
-    ///     Returns the number of trades, or -1 if one was stored before; then none of the batch was kept.
-    /// </summary>
-    private static async Task<int> TryCopyAsync(
-        NpgsqlDataSource dataSource, TradeBatch batch, CancellationToken ct)
+    /// <summary>Returns the number of trades, or -1 if one was stored before; then none of the batch was kept.</summary>
+    private static async Task<int> TryStoreAsync(TradeImports imports, TradeCopyBuffer rows, CancellationToken ct)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
         try
         {
             // InsertedAt comes from the column default, the clock of the database server.
-            await CopyAsync(conn, "Trades", batch.CopyData, ct).ConfigureAwait(false);
-            return batch.CopyData.Rows;
+            await imports.StoreAsync(rows, ct).ConfigureAwait(false);
+            return rows.Rows;
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation)
         {
@@ -768,22 +764,8 @@ public sealed class Worker : BackgroundService
 
     private static async Task CopyAsync(
         NpgsqlConnection conn, string table, TradeCopyBuffer rows, CancellationToken ct)
-    {
-        await using var stream = await conn.BeginRawBinaryCopyAsync($"""
-                                                                     COPY "{table}" ({TradeCopyBuffer.Columns})
-                                                                     FROM STDIN (FORMAT BINARY)
-                                                                     """, ct).ConfigureAwait(false);
-        try
-        {
-            await stream.WriteAsync(rows.Complete(), ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Disposing the stream ends the import successfully, which would store part of the batch.
-            await stream.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            throw;
-        }
-    }
+        => await TradeImports.WriteAsync(
+            await TradeImports.BeginAsync(conn, table, ct).ConfigureAwait(false), rows, ct).ConfigureAwait(false);
 
     private async Task RedisPublisherLoopAsync()
     {

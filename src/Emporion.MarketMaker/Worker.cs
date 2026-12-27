@@ -103,9 +103,17 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
                         market.OnTrade(in trade);
 
                 sink.Count = 0;
-                while (sink.Count < batchSize)
-                    foreach (var market in markets)
-                        market.Step();
+                // The timer often leaves several batches due at once. They are sent together: with idempotence
+                // the client sends nothing more for a partition while five messages are unconfirmed, however
+                // small they are, so batches sent one by one would wait for the broker's answer.
+                do
+                {
+                    var target = sink.Count + batchSize;
+                    while (sink.Count < target)
+                        foreach (var market in markets)
+                            market.Step();
+                } while (batchTimer is not null && pacer.TryStartBatch(Stopwatch.GetElapsedTime(started)));
+
                 feed.Flush();
                 ordersSent += sink.Count;
                 OrdersProducedCounter.Add(sink.Count);

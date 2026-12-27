@@ -469,6 +469,59 @@ public class InfrastructureChaosTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task StoredTrades_ShouldUseAnImportStartedInAdvanceWithoutLeavingItOpen()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var services = CreateStorageServices();
+        var dataSource = services.GetRequiredService<NpgsqlDataSource>();
+        await using (var create = dataSource.CreateCommand(
+                         $"""CREATE TABLE "Trades" ({string.Join(", ", TradeCopyBuffer.Columns.Split(", ").Select(c => $"{c} {(c == "\"Symbol\"" ? "text" : "bigint")}"))}, UNIQUE ("LogId", "TradeId"))"""))
+        {
+            await create.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var imports = new TradeImports(dataSource, maxStarted: 2);
+
+        async Task StoreAsync(params long[] ids)
+        {
+            var rows = new TradeCopyBuffer(ids.Length);
+            foreach (var id in ids) rows.Add(Trade(id));
+            await imports.StoreAsync(rows, cancellationToken);
+        }
+
+        // Every batch leaves a started import to the next one, and a repeat keeps nothing of its batch.
+        await StoreAsync(1, 2);
+        await StoreAsync(3);
+        Assert.Equal(1, imports.StartedCount);
+        var repeat = await Assert.ThrowsAsync<PostgresException>(() => StoreAsync(4, 3));
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, repeat.SqlState);
+        await StoreAsync(4);
+        Assert.Equal((4, 4), await CountTradesAsync(services, cancellationToken));
+
+        // A lost connection fails one batch, which can then be stored on a new one.
+        await using (var crash = dataSource.CreateCommand(
+                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"))
+        {
+            await crash.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        var lost = await Assert.ThrowsAnyAsync<NpgsqlException>(() => StoreAsync(5));
+        Assert.True(lost.IsTransient);
+        await StoreAsync(5);
+
+        // Without trades none stays open: it would keep others from changing the table.
+        await WaitUntilAsync(() => Task.FromResult(imports.StartedCount == 0), TimeSpan.FromSeconds(30), cancellationToken);
+        await using (var alter = dataSource.CreateCommand(
+                         """SET lock_timeout = '5s'; ALTER TABLE "Trades" ADD COLUMN "New" int; RESET lock_timeout"""))
+        {
+            await alter.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await StoreAsync(6);
+        Assert.Equal((6, 6), await CountTradesAsync(services, cancellationToken));
+    }
+
+    [Fact]
     public async Task DiskConfirmation_ShouldStoreTradesAgainBeforeReleasingThemWhenTheDatabaseMayHaveCrashed()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
